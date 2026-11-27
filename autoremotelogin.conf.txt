@@ -1,0 +1,126 @@
+# autoremotelogin configuration template (ASCII, English).
+# All addresses below are documentation examples from RFC 5737 and are not real.
+# Install in one command on macOS or Linux with Rust installed:
+#   curl -fsSL https://raw.githubusercontent.com/diesel7044/autoremotelogin/main/autoremotelogin.rs \
+#     | rustc --edition 2021 -O - -o /usr/local/bin/autoremotelogin
+# Then copy this file and edit it:
+#   curl -fsSL https://raw.githubusercontent.com/diesel7044/autoremotelogin/main/autoremotelogin.conf.txt \
+#     -o autoremotelogin.conf.txt
+# Run help for every command and parameter. Run validate before service start.
+# The real config holds passwords: keep it chmod 600 and out of git.
+
+[defaults]
+config_version        = 1
+enabled               = true
+protocol              = vnc
+auth_type             = ard30
+host                  = 192.0.2.10
+hostname              =
+tailscale_ip          =
+external_ip           =
+port                  = 5900
+username              = demo
+password              =
+password_env          =
+password_file         =
+ssh_key_path          =
+login_delay           = 60
+ping_interval         = 60
+ping_timeout          = 2
+ping_method           = tcp
+config_reload_interval = 60
+config_auto_write     = true
+config_auto_restore   = true
+config_backup_dir     = ./backup
+config_lock_seconds   = 10
+connect_timeout       = 5
+disconnect_delay      = 0
+retries               = 3
+retry_backoff         = 5
+jitter                = 5
+quarantine_after      = 5
+disconnect_mode       = keep_session
+screen_width          = 0
+screen_height         = 0
+color_depth           = 24
+tls_verify            = true
+proxy                 =
+discovery_priority    = hostname,dns,tailscale,external,last_known
+tailscale_interface   =
+external_ip_method    = api
+log_dir               = ./logs
+log_file              = autoremotelogin.log
+state_dir             = ./state
+tmp_dir               = ./tmp
+lock_dir              = ./lock
+log_level             = info
+log_rotate_mb         = 10
+log_redact            = true
+hot_reload            = true
+web_enabled           = false
+web_bind              = 127.0.0.1
+web_port              = 8080
+capture_enabled       = false
+capture_path          = ./captures
+ffmpeg_path           = ffmpeg
+capture_hwaccel       = auto
+capture_fps           = 15
+capture_width         = 0
+capture_height        = 0
+capture_max_seconds   = 180
+capture_max_mb        = 0
+capture_free_space_percent = 50
+capture_check_every_mb = 10
+capture_static_seconds = 30
+capture_retention_days = 7
+capture_screenshot    = false
+schedule              =
+active_hours          = 00:00-23:59
+timezone              = local
+enable_login          = true
+enable_ping           = true
+enable_capture        = true
+enable_autoconfig     = true
+max_parallel          = 8
+notify_webhook        =
+auto_repair           = false
+exec_command          =
+
+# Missing keys are taken from [defaults]. Add as many [host "name"] blocks as needed.
+[host "mac-build-01"]
+protocol              = vnc
+auth_type             = ard30
+hostname              = mac-build-01.example.test
+host                  = 192.0.2.11
+port                  = 5900
+username              = builder
+password_env          = VNC_BUILDER
+login_delay           = 60
+disconnect_delay      = 2
+
+[host "win-rdp-01"]
+protocol              = rdp
+auth_type             = password
+host                  = 198.51.100.20
+port                  = 3389
+username              = admin
+password_env          = RDP_ADMIN
+login_delay           = 90
+
+[host "proxmox-01"]
+protocol              = ssh
+auth_type             = pubkey
+host                  = 203.0.113.5
+port                  = 22
+username              = root
+ssh_key_path          = ~/.ssh/id_ed25519
+login_delay           = 60
+
+[host "lab-http-01"]
+protocol              = https
+auth_type             = bearer
+host                  = 192.0.2.21
+port                  = 443
+username              = monitor
+password_env          = LAB_HTTP_TOKEN
+login_delay           = 30
