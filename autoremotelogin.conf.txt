@@ -59,7 +59,7 @@ log_redact            = true
 hot_reload            = true
 web_enabled           = false
 web_bind              = 127.0.0.1
-web_port              = 8080
+web_port              = 47891
 capture_enabled       = false
 capture_path          = ./captures
 ffmpeg_path           = ffmpeg
@@ -98,6 +98,33 @@ mqtt_topic            = autoremotelogin/probe
 capture_source        = vnc
 local_capture_input   = 1:none
 local_capture_format  = auto
+rdp_auth              = nla
+rdp_domain            =
+rdp_gateway           =
+rdp_gateway_user      =
+rdp_gateway_pass      =
+rdp_width             = 0
+rdp_height            = 0
+rdp_bpp               = 0
+rdp_audio             = output
+rdp_clipboard         = true
+rdp_drive             =
+rdp_printer           = false
+rdp_smartcard         = false
+rdp_seamless          = false
+rdp_remote_app        =
+rdp_keyboard          =
+rdp_timezone          = false
+rdp_font_smoothing    = true
+rdp_wallpaper         = true
+rdp_window_drag       = true
+rdp_compression       = true
+rdp_log_level         = OFF
+rdp_cert_ignore       = true
+rdp_extra_args        =
+smb_share             =
+ipmi_tool             = curl
+gcloud_project        =
 
 # Missing keys are taken from [defaults]. Add as many [host "name"] blocks as needed.
 [host "mac-build-01"]
@@ -119,6 +146,41 @@ port                  = 3389
 username              = admin
 password_env          = RDP_ADMIN
 login_delay           = 90
+
+[host "win-rdp-full-01"]
+protocol              = rdp
+auth_type             = password
+host                  = 198.51.100.21
+port                  = 3389
+username              = admin
+password_env          = RDP_FULL_PASS
+rdp_auth              = nla
+rdp_domain            = example.test
+rdp_gateway           = gateway.example.test
+rdp_gateway_user      = gatewayuser
+rdp_gateway_pass      = GATEWAY_PASS
+rdp_width             = 1920
+rdp_height            = 1080
+rdp_bpp               = 32
+rdp_audio             = both
+rdp_clipboard         = true
+rdp_drive             = ~/share
+rdp_printer           = true
+rdp_smartcard         = false
+rdp_seamless          = false
+rdp_remote_app        =
+rdp_keyboard          = en-us
+rdp_timezone          = true
+rdp_font_smoothing    = true
+rdp_wallpaper         = true
+rdp_window_drag       = true
+rdp_compression       = true
+rdp_log_level         = OFF
+rdp_cert_ignore       = true
+rdp_extra_args        = /geometry:monitor:1
+login_delay           = 60
+disconnect_delay      = 3
+disconnect_mode       = keep_session
 
 [host "proxmox-01"]
 protocol              = ssh
@@ -262,6 +324,63 @@ exec_command          = kubectl -n default exec deploy/app -c app -- sh -c 'echo
 protocol              = docker
 host                  = 203.0.113.38
 exec_command          = docker exec app sh -c 'echo {user}@{host}'
+
+[host "secure-mail-01"]
+protocol              = imaps
+host                  = 198.51.100.38
+port                  = 993
+username              = mailuser
+password_env          = IMAPS_PASS
+
+[host "smb-01"]
+protocol              = smb
+host                  = 198.51.100.39
+port                  = 445
+username              = admin
+password_env          = SMB_PASS
+smb_share             = //198.51.100.39/share
+
+[host "ipmi-cli-01"]
+protocol              = ipmi
+ipmi_tool             = ipmitool
+host                  = 198.51.100.40
+username              = ADMIN
+password_env          = IPMI_PASS
+
+[host "xrdp-01"]
+protocol              = xrdp
+host                  = 198.51.100.41
+port                  = 3389
+username              = admin
+password_env          = XRDP_PASS
+
+[host "aws-ssm-01"]
+protocol              = ssm
+host                  = i-0123456789abcdef0
+username              = ssm-user
+
+[host "gcloud-01"]
+protocol              = gcloud
+host                  = instance-1
+username              = user
+gcloud_project        = example-project
+
+[host "teleport-01"]
+protocol              = tsh
+host                  = node.example.test
+username              = user
+
+[host "mosh-01"]
+protocol              = mosh
+host                  = 203.0.113.39
+username              = user
+
+[host "nx-01"]
+protocol              = nx
+host                  = 203.0.113.40
+port                  = 5000
+username              = user
+password_env          = NX_PASS
 
 [host "local-screen-01"]
 protocol              = exec

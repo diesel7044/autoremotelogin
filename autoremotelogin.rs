@@ -3,7 +3,7 @@
 // Build: rustc --edition 2021 -O autoremotelogin.rs -o autoremotelogin
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "2.0.0";
+const VERSION: &str = "2.1.0";
 const DEFAULT_CONFIG: &str = "autoremotelogin.conf.txt";
 
 // name, default, description
@@ -68,7 +68,7 @@ const SPECS: &[(&str, &str, &str)] = &[
     ("hot_reload", "true", "Reload config when its mtime changes"),
     ("web_enabled", "false", "Start JSON status listener"),
     ("web_bind", "127.0.0.1", "Status listener bind address"),
-    ("web_port", "8080", "Status listener port"),
+    ("web_port", "47891", "Web UI port, uncommon by default"),
     ("capture_enabled", "false", "Enable screen recording"),
     ("capture_path", "./captures", "Video and screenshot directory"),
     ("ffmpeg_path", "ffmpeg", "ffmpeg executable"),
@@ -107,6 +107,33 @@ const SPECS: &[(&str, &str, &str)] = &[
     ("capture_source", "vnc", "vnc, local, or none for recording input"),
     ("local_capture_input", "1:none", "ffmpeg input for capture_source=local"),
     ("local_capture_format", "auto", "auto, avfoundation, x11grab, or lavfi"),
+    ("rdp_auth", "nla", "nla, tls, rdp, negotiate"),
+    ("rdp_domain", "", "Windows domain for logon"),
+    ("rdp_gateway", "", "RD Gateway host"),
+    ("rdp_gateway_user", "", "RD Gateway username"),
+    ("rdp_gateway_pass", "", "RD Gateway password"),
+    ("rdp_width", "0", "Session width, 0 = client default"),
+    ("rdp_height", "0", "Session height, 0 = client default"),
+    ("rdp_bpp", "0", "Color depth, 0 = client default"),
+    ("rdp_audio", "output", "none, output, input, both"),
+    ("rdp_clipboard", "true", "Redirect clipboard"),
+    ("rdp_drive", "", "Local path to redirect as a drive"),
+    ("rdp_printer", "false", "Redirect printers"),
+    ("rdp_smartcard", "false", "Redirect smart card"),
+    ("rdp_seamless", "false", "Seamless remote app mode"),
+    ("rdp_remote_app", "", "Remote application program"),
+    ("rdp_keyboard", "", "Keyboard layout, for example en-us"),
+    ("rdp_timezone", "false", "Redirect timezone"),
+    ("rdp_font_smoothing", "true", "Font smoothing"),
+    ("rdp_wallpaper", "true", "Show wallpaper"),
+    ("rdp_window_drag", "true", "Full window drag"),
+    ("rdp_compression", "true", "Enable compression"),
+    ("rdp_log_level", "OFF", "xfreerdp log level"),
+    ("rdp_cert_ignore", "true", "Ignore untrusted certificate"),
+    ("rdp_extra_args", "", "Extra xfreerdp arguments, space separated"),
+    ("smb_share", "", "SMB share path, default //HOST/"),
+    ("ipmi_tool", "curl", "curl or ipmitool for ipmi"),
+    ("gcloud_project", "", "Google Cloud project for gcloud"),
 ];
 
 const TEMPLATE: &str = r#"# autoremotelogin configuration template (ASCII, English).
@@ -170,7 +197,7 @@ log_redact            = true
 hot_reload            = true
 web_enabled           = false
 web_bind              = 127.0.0.1
-web_port              = 8080
+web_port              = 47891
 capture_enabled       = false
 capture_path          = ./captures
 ffmpeg_path           = ffmpeg
@@ -209,6 +236,33 @@ mqtt_topic            = autoremotelogin/probe
 capture_source        = vnc
 local_capture_input   = 1:none
 local_capture_format  = auto
+rdp_auth              = nla
+rdp_domain            =
+rdp_gateway           =
+rdp_gateway_user      =
+rdp_gateway_pass      =
+rdp_width             = 0
+rdp_height            = 0
+rdp_bpp               = 0
+rdp_audio             = output
+rdp_clipboard         = true
+rdp_drive             =
+rdp_printer           = false
+rdp_smartcard         = false
+rdp_seamless          = false
+rdp_remote_app        =
+rdp_keyboard          =
+rdp_timezone          = false
+rdp_font_smoothing    = true
+rdp_wallpaper         = true
+rdp_window_drag       = true
+rdp_compression       = true
+rdp_log_level         = OFF
+rdp_cert_ignore       = true
+rdp_extra_args        =
+smb_share             =
+ipmi_tool             = curl
+gcloud_project        =
 
 # Missing keys are taken from [defaults]. Add as many [host "name"] blocks as needed.
 [host "mac-build-01"]
@@ -230,6 +284,41 @@ port                  = 3389
 username              = admin
 password_env          = RDP_ADMIN
 login_delay           = 90
+
+[host "win-rdp-full-01"]
+protocol              = rdp
+auth_type             = password
+host                  = 198.51.100.21
+port                  = 3389
+username              = admin
+password_env          = RDP_FULL_PASS
+rdp_auth              = nla
+rdp_domain            = example.test
+rdp_gateway           = gateway.example.test
+rdp_gateway_user      = gatewayuser
+rdp_gateway_pass      = GATEWAY_PASS
+rdp_width             = 1920
+rdp_height            = 1080
+rdp_bpp               = 32
+rdp_audio             = both
+rdp_clipboard         = true
+rdp_drive             = ~/share
+rdp_printer           = true
+rdp_smartcard         = false
+rdp_seamless          = false
+rdp_remote_app        =
+rdp_keyboard          = en-us
+rdp_timezone          = true
+rdp_font_smoothing    = true
+rdp_wallpaper         = true
+rdp_window_drag       = true
+rdp_compression       = true
+rdp_log_level         = OFF
+rdp_cert_ignore       = true
+rdp_extra_args        = /geometry:monitor:1
+login_delay           = 60
+disconnect_delay      = 3
+disconnect_mode       = keep_session
 
 [host "proxmox-01"]
 protocol              = ssh
@@ -373,6 +462,63 @@ exec_command          = kubectl -n default exec deploy/app -c app -- sh -c 'echo
 protocol              = docker
 host                  = 203.0.113.38
 exec_command          = docker exec app sh -c 'echo {user}@{host}'
+
+[host "secure-mail-01"]
+protocol              = imaps
+host                  = 198.51.100.38
+port                  = 993
+username              = mailuser
+password_env          = IMAPS_PASS
+
+[host "smb-01"]
+protocol              = smb
+host                  = 198.51.100.39
+port                  = 445
+username              = admin
+password_env          = SMB_PASS
+smb_share             = //198.51.100.39/share
+
+[host "ipmi-cli-01"]
+protocol              = ipmi
+ipmi_tool             = ipmitool
+host                  = 198.51.100.40
+username              = ADMIN
+password_env          = IPMI_PASS
+
+[host "xrdp-01"]
+protocol              = xrdp
+host                  = 198.51.100.41
+port                  = 3389
+username              = admin
+password_env          = XRDP_PASS
+
+[host "aws-ssm-01"]
+protocol              = ssm
+host                  = i-0123456789abcdef0
+username              = ssm-user
+
+[host "gcloud-01"]
+protocol              = gcloud
+host                  = instance-1
+username              = user
+gcloud_project        = example-project
+
+[host "teleport-01"]
+protocol              = tsh
+host                  = node.example.test
+username              = user
+
+[host "mosh-01"]
+protocol              = mosh
+host                  = 203.0.113.39
+username              = user
+
+[host "nx-01"]
+protocol              = nx
+host                  = 203.0.113.40
+port                  = 5000
+username              = user
+password_env          = NX_PASS
 
 [host "local-screen-01"]
 protocol              = exec
@@ -1226,21 +1372,72 @@ fn do_login(c: &Config, h: &Host, progress: bool) -> R<()> {
             else { args.push("true".into()); }
             run_command("ssh", &args, &host, progress)?;
         }
-        "rdp" | "smb" | "spice" => {
-            let (client, mut args) = if proto == "spice" {
-                ("spicy", vec!["-h".into(), host.clone(), "-p".into(), port.to_string(), "-w".into(), pass.clone()])
+        "rdp" | "xrdp" => {
+            let client = if Command::new("xfreerdp").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() { "xfreerdp" } else { "rdesktop" };
+            let mut args = vec![format!("/v:{}", host), format!("/u:{}", user), format!("/p:{}", pass)];
+            if client == "rdesktop" {
+                if port != 3389 { args.push(format!("-p{}", port)); }
+                args.push("-T".into()); args.push(format!("autoremotelogin-{}", h.name));
             } else {
-                let cname = if Command::new("xfreerdp").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() { "xfreerdp" } else { "rdesktop" };
-                (cname, vec![format!("/v:{}", host), format!("/u:{}", user), format!("/p:{}", pass), "/cert:ignore".into()])
-            };
-            if proto != "spice" && port != 3389 { args.push(format!("/port:{}", port)); }
+                if port != 3389 { args.push(format!("/port:{}", port)); }
+                let g = |k: &str| c.get(Some(h), k);
+                args.push(format!("/auth:{}", g("rdp_auth")));
+                let domain = g("rdp_domain");
+                if !domain.is_empty() { args.push(format!("/d:{}", domain)); }
+                if g("rdp_cert_ignore") == "true" { args.push("/cert:ignore".into()); }
+                else { args.push("/cert:normal".into()); }
+                let gw = g("rdp_gateway");
+                if !gw.is_empty() {
+                    args.push(format!("/g:{}", gw));
+                    let gu = g("rdp_gateway_user");
+                    if !gu.is_empty() { args.push(format!("/gu:{}", gu)); }
+                    let gp = g("rdp_gateway_pass");
+                    if !gp.is_empty() { args.push(format!("/gp:{}", gp)); }
+                }
+                let w = g("rdp_width"); let ht = g("rdp_height"); let bpp = g("rdp_bpp");
+                if w != "0" { args.push(format!("/w:{}", w)); }
+                if ht != "0" { args.push(format!("/h:{}", ht)); }
+                if bpp != "0" { args.push(format!("/bpp:{}", bpp)); }
+                match g("rdp_audio").as_str() {
+                    "none" => args.push("/audio-mode:1".into()),
+                    "input" => args.push("/microphone".into()),
+                    "both" => { args.push("/sound".into()); args.push("/microphone".into()); }
+                    _ => args.push("/sound".into()),
+                }
+                if g("rdp_clipboard") == "true" { args.push("/clipboard".into()); }
+                let drive = g("rdp_drive");
+                if !drive.is_empty() { args.push(format!("/drive:{}", expand_home(&drive))); }
+                if g("rdp_printer") == "true" { args.push("/printer".into()); }
+                if g("rdp_smartcard") == "true" { args.push("/smartcard".into()); }
+                let app = g("rdp_remote_app");
+                if !app.is_empty() { args.push(format!("/app:{}", app)); }
+                else if g("rdp_seamless") == "true" { args.push("/app".into()); }
+                let kbd = g("rdp_keyboard");
+                if !kbd.is_empty() { args.push(format!("/kbd:{}", kbd)); }
+                if g("rdp_timezone") == "true" { args.push("/timezone".into()); }
+                if g("rdp_font_smoothing") == "true" { args.push("/fonts".into()); }
+                if g("rdp_wallpaper") == "true" { args.push("/wallpaper".into()); }
+                if g("rdp_window_drag") == "true" { args.push("/window-drag".into()); }
+                if g("rdp_compression") == "true" { args.push("/compression".into()); }
+                let lvl = g("rdp_log_level");
+                if !lvl.is_empty() { args.push(format!("/log-level:{}", lvl)); }
+                for a in g("rdp_extra_args").split_whitespace() { if !a.is_empty() { args.push(a.to_string()); } }
+            }
             let delay = c.secs(Some(h), "disconnect_delay");
             let mut child = Command::new(client).args(&args).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-                .map_err(|e| AppError::new("E_PROTO_UNSUPPORTED", format!("{}: {}", client, e)).with(&host, "install freerdp or spicy"))?;
+                .map_err(|e| AppError::new("E_PROTO_UNSUPPORTED", format!("{}: {}", client, e)).with(&host, "install freerdp or xfreerdp"))?;
             thread::sleep(Duration::from_secs(delay));
             let _ = child.kill(); let _ = child.wait();
         }
-        "http" | "https" | "redfish" | "ipmi" | "ldap" | "ftp" | "smtp" | "imap" | "pop3" | "winrm" => {
+        "spice" => {
+            let args = vec!["-h".into(), host.clone(), "-p".into(), port.to_string(), "-w".into(), pass.clone()];
+            let delay = c.secs(Some(h), "disconnect_delay");
+            let mut child = Command::new("spicy").args(&args).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+                .map_err(|e| AppError::new("E_PROTO_UNSUPPORTED", format!("spicy: {}", e)).with(&host, "install spice-client"))?;
+            thread::sleep(Duration::from_secs(delay));
+            let _ = child.kill(); let _ = child.wait();
+        }
+        "http" | "https" | "redfish" | "ldap" | "ftp" | "smtp" | "imap" | "pop3" | "winrm" => {
             let scheme = match proto.as_str() {
                 "http" => "http", "ftp" => "ftp", "smtp" => "smtp", "imap" => "imap",
                 "pop3" => "pop3", "ldap" => "ldap", _ => "https",
@@ -1312,6 +1509,45 @@ fn do_login(c: &Config, h: &Host, progress: bool) -> R<()> {
             let st = Command::new("sh").arg("-c").arg(cmd).status()
                 .map_err(|e| AppError::new("E_PROTO_UNSUPPORTED", format!("sh: {}", e)))?;
             if !st.success() { return Err(AppError::new("E_AUTH_FAILED", "exec command failed")); }
+        }
+        "ftps" | "ldaps" | "imaps" | "pop3s" | "smtps" | "webdav" => {
+            let scheme = match proto.as_str() { "ftps" => "ftp", "ldaps" => "ldap", "imaps" => "imap", "pop3s" => "pop3", "smtps" => "smtp", _ => "https" };
+            let url = format!("{}://{}:{}/", scheme, host, port);
+            let args = vec!["-sS".into(), "-o".into(), "/dev/null".into(), "-u".into(), format!("{}:{}", user, pass), url];
+            run_command("curl", &args, &host, progress)?;
+        }
+        "smb" => {
+            let share = if c.get(Some(h), "smb_share").is_empty() { format!("//{}/", host) } else { c.get(Some(h), "smb_share") };
+            let args = vec!["-L".into(), share, "-U".into(), format!("{}%{}", user, pass)];
+            run_command("smbclient", &args, &host, progress)?;
+        }
+        "ipmi" => {
+            if c.get(Some(h), "ipmi_tool") == "ipmitool" {
+                let args = vec!["-I".into(), "lanplus".into(), "-H".into(), host.clone(), "-U".into(), user, "-P".into(), pass, "chassis".into(), "power".into(), "status".into()];
+                run_command("ipmitool", &args, &host, progress)?;
+            }
+        }
+        "nx" => {
+            let args = vec!["-h".into(), host.clone(), "-p".into(), port.to_string(), "-u".into(), user, "-P".into(), pass];
+            run_command("nxclient", &args, &host, progress)?;
+        }
+        "ssm" => {
+            let args = vec!["ssm".into(), "start-session".into(), "--target".into(), host.clone(), "--document-name".into(), "SSM-SessionManagerRunShell".into()];
+            run_command("aws", &args, &host, progress)?;
+        }
+        "gcloud" => {
+            let mut args = vec!["compute".into(), "ssh".into(), "--quiet".into()];
+            if !c.get(Some(h), "gcloud_project").is_empty() { args.push("--project".into()); args.push(c.get(Some(h), "gcloud_project")); }
+            args.push(format!("{}@{}", user, host)); args.push("--command".into()); args.push("true".into());
+            run_command("gcloud", &args, &host, progress)?;
+        }
+        "tsh" => {
+            let args = vec!["ssh".into(), format!("{}@{}", user, host), "true".into()];
+            run_command("tsh", &args, &host, progress)?;
+        }
+        "mosh" => {
+            let args = vec![format!("{}@{}", user, host)];
+            run_command("mosh", &args, &host, progress)?;
         }
         _ => return Err(AppError::new("E_PROTO_UNSUPPORTED", format!("protocol {}", proto)).with(&host, "see help protocol list")),
     }
@@ -1530,12 +1766,14 @@ fn autologin(cfg_path: &Path, args: &[String], dry: bool, json: bool) -> R<()> {
 
 fn default_port(proto: &str) -> u16 {
     match proto.to_ascii_lowercase().as_str() {
-        "ssh"|"sftp"|"scp"|"x11" => 22, "rdp"|"smb" => 3389, "spice" => 5930,
-        "http" => 80, "https"|"redfish"|"ipmi" => 443, "telnet" => 23,
-        "ftp" => 21, "smtp" => 587, "imap" => 993, "pop3" => 995,
-        "ldap" => 389, "snmp" => 161, "winrm" => 5985, "mqtt" => 1883,
+        "ssh"|"sftp"|"scp"|"x11"|"tsh"|"mosh" => 22,
+        "rdp"|"xrdp"|"smb" => 3389, "spice" => 5930, "nx" => 5000,
+        "http"|"webdav" => 80, "https"|"redfish"|"ipmi" => 443, "telnet" => 23,
+        "ftp"|"ftps" => 21, "smtp" => 587, "smtps" => 465,
+        "imap"|"imaps" => 993, "pop3"|"pop3s" => 995,
+        "ldap" => 389, "ldaps" => 636, "snmp" => 161, "winrm" => 5985, "mqtt" => 1883,
         "redis" => 6379, "postgres" => 5432, "mysql" => 3306,
-        "serial"|"kubectl"|"docker"|"exec"|"local" => 0, _ => 5900,
+        "serial"|"kubectl"|"docker"|"exec"|"local"|"ssm"|"gcloud" => 0, _ => 5900,
     }
 }
 
@@ -1610,22 +1848,393 @@ fn repair(c: &Config, hname: &str) -> R<()> {
     Ok(())
 }
 
-// ---------------- web status ----------------
+// ---------------- full web UI ----------------
 
-fn web_start(c: Arc<Config>, errors: Arc<Mutex<Vec<String>>>, start: Instant) -> R<()> {
+const WEB_HTML: &str = r#"<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>autoremotelogin</title>
+<style>
+body{font-family:-apple-system,Segoe UI,monospace;background:linear-gradient(135deg,#0b1020,#111827);color:#e5e7eb;margin:0;padding:20px}
+h1{font-size:22px;color:#7dd3fc;margin:0 0 6px;text-shadow:0 0 12px #38bdf866}
+h2{font-size:15px;color:#93c5fd;border-bottom:1px solid #334155;padding-bottom:4px;margin-top:18px}
+table{border-collapse:collapse;width:100%;margin-bottom:10px;background:#0f172a}
+td,th{border:1px solid #334155;padding:6px;font-size:12px}
+th{background:#1e293b;color:#93c5fd;text-align:left}
+button,input,select{background:#1e293b;color:#e2e8f0;border:1px solid #475569;padding:4px 8px;border-radius:6px}
+button{cursor:pointer;transition:.15s} button:hover{background:#2563eb;color:#fff}
+pre{background:#020617;padding:10px;border:1px solid #334155;border-radius:8px;max-height:220px;overflow:auto;color:#a7f3d0}
+#screen{background:#000;border:1px solid #475569;border-radius:8px;max-width:100%;cursor:crosshair;box-shadow:0 4px 18px #0008}
+.row{margin:8px 0} .ok{color:#86efac} .bad{color:#fca5a5}
+a{color:#7dd3fc} video{border:1px solid #475569;border-radius:8px;background:#000}
+</style></head><body>
+<h1>autoremotelogin v2.1 - remote session manager</h1>
+<div id="status"></div>
+<h2>Hosts</h2><table id="hosts"><tr><th>host</th><th>protocol</th><th>address</th><th>actions</th></tr></table>
+<h2>Live screen and remote control</h2>
+<div class="row"><select id="screenhost"></select><button onclick="refreshScreen()">connect screen</button>
+<button onclick="takeShot()">save screenshot</button></div>
+<img id="screen" alt="no screen" onclick="clickScreen(event)">
+<div class="row"><input id="keytext" placeholder="type text" size="40">
+<button onclick="sendKeys()">send keys</button>
+<input id="keysym" placeholder="keysym hex, e.g. ff0d" size="18">
+<button onclick="sendKeysym()">send key</button></div>
+<h2>Config editor</h2>
+<div class="row"><select id="cfghost"></select><input id="cfgkey" placeholder="key" size="24">
+<input id="cfgvalue" placeholder="value" size="30"><button onclick="setConfig()">set</button></div>
+<pre id="diff"></pre>
+<h2>Screenshots</h2><div id="shots"></div>
+<h2>Videos</h2><div id="videos"></div><video id="player" controls width="480"></video>
+<h2>Logs</h2><pre id="logs"></pre>
+<script>
+const q=o=>Object.keys(o).map(k=>encodeURIComponent(k)+'='+encodeURIComponent(o[k])).join('&');
+async function api(p,o){o=o||{};let r=await fetch('/api/'+p+'?'+q(o));return r.text();}
+async function load(){
+ document.getElementById('status').textContent=await api('status');
+ let hs=JSON.parse(await api('hosts'));
+ let t=document.getElementById('hosts');t.innerHTML='<tr><th>host</th><th>protocol</th><th>address</th><th>actions</th></tr>';
+ let sl=document.getElementById('screenhost'),cl=document.getElementById('cfghost');
+ sl.innerHTML='';cl.innerHTML='';
+ hs.forEach(h=>{
+  t.insertAdjacentHTML('beforeend','<tr><td>'+h.name+'</td><td>'+h.protocol+'</td><td>'+h.host+':'+h.port+'</td><td>'+
+   '<button onclick="act(\'ping\',\''+h.name+'\')">ping</button>'+
+   '<button onclick="act(\'login\',\''+h.name+'\')">login</button>'+
+   '<button onclick="act(\'capture\',\''+h.name+'\')">record</button>'+
+   '<button onclick="act(\'screenshot\',\''+h.name+'\')">shot</button>'+
+   '<button onclick="act(\'remove\',\''+h.name+'\')">del</button></td></tr>');
+  let a=document.createElement('option');a.value=h.name;a.textContent=h.name;sl.appendChild(a);
+  let b=document.createElement('option');b.value=h.name;b.textContent=h.name;cl.appendChild(b);
+ });
+ document.getElementById('diff').textContent=await api('config/diff');
+ document.getElementById('logs').textContent=await api('logs',{lines:80});
+ listFiles();
+}
+async function act(op,host){let r=await api(op,{host:host});alert(r);load();}
+function screenHost(){return document.getElementById('screenhost').value;}
+function refreshScreen(){let i=document.getElementById('screen');i.src='/shot?host='+encodeURIComponent(screenHost())+'&t='+Date.now();}
+setInterval(refreshScreen,1000);
+async function takeShot(){alert(await api('screenshot',{host:screenHost()}));listFiles();}
+async function clickScreen(e){let i=document.getElementById('screen');
+ let x=Math.round(e.offsetX*i.naturalWidth/i.clientWidth),y=Math.round(e.offsetY*i.naturalHeight/i.clientHeight);
+ let b=e.button===2?2:1;await api('click',{host:screenHost(),x:x,y:y,button:b});}
+async function sendKeys(){await api('key',{host:screenHost(),text:document.getElementById('keytext').value});}
+async function sendKeysym(){await api('key',{host:screenHost(),keysym:document.getElementById('keysym').value});}
+async function setConfig(){let host=document.getElementById('cfghost').value,key=document.getElementById('cfgkey').value,value=document.getElementById('cfgvalue').value;
+ alert(await api('config/set',{host:host,key:key,value:value}));load();}
+async function listFiles(){let s=JSON.parse(await api('files',{kind:'screenshot'}));
+ document.getElementById('shots').innerHTML=s.map(f=>'<a href="/file?path='+encodeURIComponent(f.path)+'">'+f.name+'</a> '+f.size+' ').join(' ');
+ let v=JSON.parse(await api('files',{kind:'video'}));
+ document.getElementById('videos').innerHTML=v.map(f=>'<button onclick="document.getElementById(\'player\').src=\'/file?path='+encodeURIComponent(f.path)+'\'">'+f.name+'</button> '+f.size+' ').join(' ');}
+load();
+</script></body></html>"#;
+
+struct WebState {
+    cfg: Mutex<Config>,
+    errors: Arc<Mutex<Vec<String>>>,
+    start: Instant,
+    sessions: Mutex<HashMap<String, Arc<Mutex<Vnc>>>>,
+}
+
+fn url_dec(s: &str) -> String {
+    let b = s.as_bytes(); let mut out = Vec::new(); let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let h = |c: u8| -> u8 { if c.is_ascii_digit() { c - b'0' } else { (c | 0x20) - b'a' + 10 } };
+            out.push(h(b[i+1]) * 16 + h(b[i+2])); i += 3;
+        } else { out.push(if b[i] == b'+' { b' ' } else { b[i] }); i += 1; }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_query(q: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for p in q.split('&') {
+        if let Some((k, v)) = p.split_once('=') { m.insert(url_dec(k), url_dec(v)); }
+    }
+    m
+}
+
+fn qget(q: &HashMap<String, String>, k: &str) -> String { q.get(k).cloned().unwrap_or_default() }
+
+fn http_reply(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
+    let h = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", status, ctype, body.len());
+    let _ = s.write_all(h.as_bytes()); let _ = s.write_all(body);
+}
+
+fn jarr(items: Vec<String>) -> String { format!("[{}]", items.join(",")) }
+
+fn web_session(state: &WebState, name: &str) -> R<Arc<Mutex<Vnc>>> {
+    let existing = { state.sessions.lock().unwrap().get(name).cloned() };
+    if let Some(v) = existing { return Ok(v); }
+    let c = state.cfg.lock().unwrap().clone();
+    let h = c.host(name).ok_or_else(|| AppError::new("E_CONFIG_PARSE", format!("unknown host {}", name)))?.clone();
+    let auth = c.get(Some(&h), "auth_type");
+    let mut v = vnc_open(&c, &h, &auth)?;
+    vnc_set_format(&mut v)?;
+    vnc_frame_request(&mut v, 0)?;
+    let _ = vnc_read_frame(&mut v)?;
+    let v = Arc::new(Mutex::new(v));
+    state.sessions.lock().unwrap().insert(name.to_string(), v.clone());
+    Ok(v)
+}
+
+fn jpeg_from_fb(w: u16, h: u16, fb: &[u8], ffmpeg: &str) -> R<Vec<u8>> {
+    let dim = format!("{}x{}", w, h);
+    let mut child = Command::new(ffmpeg)
+        .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &dim,
+               "-i", "-", "-frames:v", "1", "-f", "mjpeg", "-q:v", "5", "-"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        .map_err(|e| AppError::new("E_FFMPEG", format!("spawn ffmpeg: {}", e)))?;
+    if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(fb); }
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() { let _ = stdout.read_to_end(&mut out); }
+    let _ = child.wait();
+    if out.is_empty() { return Err(AppError::new("E_FFMPEG", "no jpeg produced")); }
+    Ok(out)
+}
+
+fn vnc_pointer(v: &mut Vnc, x: u16, y: u16, button: u8) {
+    let mut m = vec![5u8, button]; m.extend_from_slice(&x.to_be_bytes()); m.extend_from_slice(&y.to_be_bytes());
+    let _ = v.s.write_all(&m);
+}
+
+fn vnc_key(v: &mut Vnc, keysym: u32, down: u8) {
+    let mut m = vec![4u8, down, 0, 0]; m.extend_from_slice(&keysym.to_be_bytes());
+    let _ = v.s.write_all(&m);
+}
+
+fn safe_file(c: &Config, raw: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(raw).canonicalize().ok()?;
+    let roots = [c.get(None, "capture_path"), c.get(None, "log_dir"), c.get(None, "state_dir")];
+    for r in roots {
+        if let Ok(base) = PathBuf::from(expand_home(&r)).canonicalize() { if p.starts_with(&base) { return Some(p); } }
+    }
+    None
+}
+
+fn list_json_files(dir: &Path, suffix: &str) -> String {
+    let mut items = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.ends_with(suffix) { continue; }
+            let md = e.metadata().ok();
+            let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
+            let p = e.path().canonicalize().unwrap_or_else(|_| e.path());
+            items.push(format!("{{\"name\":\"{}\",\"size\":{},\"path\":\"{}\"}}", esc(&n), size, esc(&p.to_string_lossy())));
+        }
+    }
+    jarr(items)
+}
+
+fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
+    let mut buf = Vec::new(); let mut tmp = [0u8; 1024];
+    loop {
+        match s.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 65536 { break; }
+            }
+            Err(_) => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let line = head.lines().next().unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let _method = parts.next().unwrap_or("GET");
+    let target = parts.next().unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') { Some((p, q)) => (p.to_string(), q.to_string()), None => (target, String::new()) };
+    let q = parse_query(&query);
+    let c = { state.cfg.lock().unwrap().clone() };
+
+    if path == "/" || path == "/index.html" { http_reply(&mut s, "200 OK", "text/html; charset=utf-8", WEB_HTML.as_bytes()); return; }
+
+    if path == "/shot" {
+        let name = qget(&q, "host");
+        match web_session(&state, &name).and_then(|v| {
+            let v = v.lock().unwrap();
+            let mut v = v;
+            vnc_frame_request(&mut v, 0)?;
+            let fb = vnc_read_frame(&mut v)?;
+            jpeg_from_fb(v.w, v.h, &fb, &c.get(None, "ffmpeg_path"))
+        }) {
+            Ok(jpg) => http_reply(&mut s, "200 OK", "image/jpeg", &jpg),
+            Err(e) => http_reply(&mut s, "500 Internal Server Error", "text/plain", e.msg.as_bytes()),
+        }
+        return;
+    }
+
+    if path == "/file" {
+        let raw = qget(&q, "path");
+        if let Some(p) = safe_file(&c, &raw) {
+            if let Ok(b) = fs::read(&p) {
+                let ct = if p.extension().map(|x| x == "mp4").unwrap_or(false) { "video/mp4" } else { "image/jpeg" };
+                http_reply(&mut s, "200 OK", ct, &b); return;
+            }
+        }
+        http_reply(&mut s, "404 Not Found", "text/plain", b"file not found or outside allowed directories"); return;
+    }
+
+    if path.starts_with("/api/") {
+        let op = &path[5..];
+        let body = match op {
+            "status" => {
+                let errs: Vec<String> = { state.errors.lock().unwrap().clone() };
+                format!("{{\"status\":\"ok\",\"version\":\"{}\",\"uptime\":{},\"hosts\":{},\"sessions\":{},\"web_port\":{},\"errors\":{}}}",
+                    VERSION, state.start.elapsed().as_secs(), c.hosts.len(), state.sessions.lock().unwrap().len(),
+                    c.num(None, "web_port"), jarr(errs.iter().map(|e| format!("\"{}\"", esc(e))).collect()))
+            }
+            "hosts" => jarr(c.hosts.iter().map(|h| format!("{{\"name\":\"{}\",\"protocol\":\"{}\",\"host\":\"{}\",\"port\":\"{}\",\"enabled\":{}}}",
+                esc(&h.name), esc(&c.get(Some(h), "protocol")), esc(&c.get(Some(h), "host")),
+                esc(&c.get(Some(h), "port")), c.flag(Some(h), "enabled"))).collect()),
+            "protocols" => jarr(["vnc","ard","rfb","proxmox","vmware","ssh","sftp","scp","x11","rdp","smb","spice",
+                "http","https","redfish","ipmi","ldap","ftp","smtp","imap","pop3","winrm","snmp","telnet","serial",
+                "mqtt","redis","postgres","mysql","docker","kubectl","exec","local","xrdp","ftps","ldaps",
+                "imaps","pop3s","smtps","webdav","smb","ipmi","nx","ssm","gcloud","tsh","mosh"].iter().map(|x| format!("\"{}\"", x)).collect()),
+            "errors" => jarr(errors_json().into_iter().map(|x| format!("\"{}\"", x)).collect()),
+            "config/diff" => {
+                let mut rows = Vec::new();
+                for h in &c.hosts { for (k, v, _) in SPECS { let eff = c.get(Some(h), k); if eff != *v { rows.push(format!("{}:{} = {} (default {})", h.name, k, eff, v)); } } }
+                jarr(rows.iter().map(|x| format!("\"{}\"", esc(x))).collect())
+            }
+            "config/get" => {
+                let name = qget(&q, "host"); let key = qget(&q, "key");
+                let h = c.host(&name); format!("{{\"value\":\"{}\"}}", esc(&c.get(h, &key)))
+            }
+            "config/set" => {
+                let name = qget(&q, "host"); let key = qget(&q, "key"); let value = qget(&q, "value");
+                let host = if name.is_empty() { None } else { Some(name.as_str()) };
+                match config_set_key(&c.path, host, &key, &value, false) {
+                    Ok(old) => {
+                        if let Ok(n) = load_config(&c.path) { *state.cfg.lock().unwrap() = n; }
+                        format!("{{\"status\":\"ok\",\"key\":\"{}\",\"old\":\"{}\",\"new\":\"{}\"}}", esc(&key), esc(&old), esc(&value))
+                    }
+                    Err(e) => e.json(),
+                }
+            }
+            "host/add" => {
+                let name = qget(&q, "host");
+                match config_set_key(&c.path, Some(&name), "host", &name, false) {
+                    Ok(_) => { if let Ok(n) = load_config(&c.path) { *state.cfg.lock().unwrap() = n; } format!("{{\"status\":\"added\",\"host\":\"{}\"}}", esc(&name)) }
+                    Err(e) => e.json(),
+                }
+            }
+            "host/remove" => {
+                let name = qget(&q, "host");
+                let lock = match ConfigLock::acquire(&c.path, 10) { Ok(x) => x, Err(e) => { http_reply(&mut s,"500 Internal Server Error","text/plain",e.msg.as_bytes()); return; } };
+                let text = fs::read_to_string(&c.path).unwrap_or_default();
+                let mut out = Vec::new(); let mut skip = false;
+                for l in text.lines() { let t = l.trim(); if t.starts_with('[') && t.ends_with(']') { skip = t == format!("[host \"{}\"]", name); } if !skip { out.push(l.to_string()); } }
+                let _ = fs::write(&c.path, out.join("\n") + "\n"); drop(lock);
+                if let Ok(n) = load_config(&c.path) { *state.cfg.lock().unwrap() = n; }
+                format!("{{\"status\":\"removed\",\"host\":\"{}\"}}", esc(&name))
+            }
+            "host/enable" => {
+                let name = qget(&q, "host"); let val = qget(&q, "value");
+                match config_set_key(&c.path, Some(&name), "enabled", &val, false) {
+                    Ok(_) => { if let Ok(n) = load_config(&c.path) { *state.cfg.lock().unwrap() = n; } "{\"status\":\"ok\"}".into() }
+                    Err(e) => e.json(),
+                }
+            }
+            "ping" | "login" | "capture" | "screenshot" | "repair" | "autologin" | "discover" => {
+                let name = qget(&q, "host");
+                match op {
+                    "discover" => jarr(resolve_addresses(&name).iter().map(|(m,a)| format!("{{\"method\":\"{}\",\"address\":\"{}\"}}", esc(m), esc(a))).collect()),
+                    "repair" => match repair(&c, &name) { Ok(_) => "{\"status\":\"repaired\"}".into(), Err(e) => e.json() },
+                    "autologin" => {
+                        let proto = qget(&q, "protocol"); let user = qget(&q, "user"); let pass = qget(&q, "pass");
+                        let port = qget(&q, "port"); let path = c.path.clone();
+                        thread::spawn(move || { let mut a = vec![name, proto, user, pass]; if !port.is_empty() { a.push(port); } let _ = autologin(&path, &a, false, false); });
+                        "{\"status\":\"autologin started; password in query is visible in logs\"}".into()
+                    }
+                    _ => {
+                        let cc = c.clone(); let target = name.clone(); let op_owned = op.to_string();
+                        thread::spawn(move || {
+                            if let Some(h) = cc.host(&target).cloned() {
+                                let r = match op_owned.as_str() { "ping" => ping(&cc, &h), "login" => do_login(&cc, &h, false), "capture" => capture(&cc, &h, false), "screenshot" => web_save_shot(&cc, &h), _ => Ok(()) };
+                                if let Err(e) = r { eprintln!("web task {} failed: {}", op_owned, e.msg); }
+                            }
+                        });
+                        format!("{{\"status\":\"{} started\",\"host\":\"{}\"}}", esc(op), esc(&name))
+                    }
+                }
+            }
+            "click" => {
+                let name = qget(&q, "host");
+                let x = qget(&q, "x").parse::<u16>().unwrap_or(0);
+                let y = qget(&q, "y").parse::<u16>().unwrap_or(0);
+                let b = qget(&q, "button").parse::<u8>().unwrap_or(1);
+                match web_session(&state, &name) {
+                    Ok(v) => { let mut g = v.lock().unwrap(); vnc_pointer(&mut g, x, y, b); vnc_pointer(&mut g, x, y, 0); "{\"status\":\"click sent\"}".into() }
+                    Err(e) => e.json(),
+                }
+            }
+            "key" => {
+                let name = qget(&q, "host");
+                let text = qget(&q, "text");
+                let ks = qget(&q, "keysym");
+                let mut syms: Vec<u32> = if ks.is_empty() { text.chars().map(|c| c as u32).collect() }
+                    else { u32::from_str_radix(&ks, 16).ok().into_iter().collect() };
+                if ks == "ff0d" || text.contains('\n') { syms.push(0xff0d); }
+                match web_session(&state, &name) {
+                    Ok(v) => { let mut g = v.lock().unwrap(); for k in syms { vnc_key(&mut g, k, 1); vnc_key(&mut g, k, 0); } "{\"status\":\"keys sent\"}".into() }
+                    Err(e) => e.json(),
+                }
+            }
+            "files" => {
+                let dir = PathBuf::from(c.get(None, "capture_path"));
+                let kind = qget(&q, "kind");
+                let suffix = if kind == "video" { ".mp4" } else { ".jpg" };
+                list_json_files(&dir, suffix)
+            }
+            "logs" => {
+                let n = qget(&q, "lines").parse::<usize>().unwrap_or(50);
+                let p = PathBuf::from(c.get(None, "log_dir")).join(c.get(None, "log_file"));
+                let all = fs::read_to_string(p).unwrap_or_default();
+                let lines: Vec<&str> = all.lines().collect();
+                let start = lines.len().saturating_sub(n);
+                jarr(lines[start..].iter().map(|l| format!("\"{}\"", esc(l))).collect())
+            }
+            _ => "{\"error\":\"unknown api\"}".into(),
+        };
+        http_reply(&mut s, "200 OK", "application/json", body.as_bytes());
+        return;
+    }
+    http_reply(&mut s, "404 Not Found", "text/plain", b"not found");
+}
+
+fn web_save_shot(c: &Config, h: &Host) -> R<()> {
+    let c2 = c.clone(); let h2 = h.clone();
+    let v = web_session_raw(&c2, &h2)?;
+    let mut v = v;
+    vnc_frame_request(&mut v, 0)?;
+    let fb = vnc_read_frame(&mut v)?;
+    let jpg = jpeg_from_fb(v.w, v.h, &fb, &c.get(None, "ffmpeg_path"))?;
+    let dir = PathBuf::from(c.get(Some(h), "capture_path")); fs::create_dir_all(&dir).ok();
+    let p = dir.join(format!("screenshot_{}_{}.jpg", h.name, now_secs()));
+    fs::write(&p, &jpg).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?;
+    Ok(())
+}
+
+fn web_session_raw(c: &Config, h: &Host) -> R<Vnc> {
+    let mut v = vnc_open(c, h, &c.get(Some(h), "auth_type"))?;
+    vnc_set_format(&mut v)?; Ok(v)
+}
+
+fn errors_json() -> Vec<String> {
+    ["E_CONFIG_PARSE","E_CONFIG_LOCK","E_CONFIG_WRITE","E_PING_TIMEOUT","E_AUTH_FAILED",
+     "E_PROTO_HANDSHAKE","E_PROTO_UNSUPPORTED","E_SCHEDULE_INVALID","E_CAPTURE_DISK_LOW",
+     "E_FFMPEG","E_WEB_BIND","E_HOST_DISABLED","E_QUARANTINED"].iter().map(|s| s.to_string()).collect()
+}
+
+fn web_start(c: &Config, errors: Arc<Mutex<Vec<String>>>, start: Instant) -> R<()> {
     let bind = c.get(None, "web_bind"); let port = c.num(None, "web_port") as u16;
     let listener = TcpListener::bind((bind.as_str(), port))
         .map_err(|e| AppError::new("E_WEB_BIND", format!("{}:{}: {}", bind, port, e)))?;
+    let state = Arc::new(WebState { cfg: Mutex::new(c.clone()), errors, start, sessions: Mutex::new(HashMap::new()) });
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let mut s = stream;
-            let mut buf = [0u8; 256]; let _ = s.read(&mut buf);
-            let errs: Vec<String> = { errors.lock().unwrap().clone() };
-            let body = format!("{{\"version\":\"{}\",\"uptime\":{},\"hosts\":{},\"errors\":[{}]}}",
-                VERSION, start.elapsed().as_secs(), c.hosts.len(),
-                errs.iter().map(|e| format!("\"{}\"", esc(e))).collect::<Vec<_>>().join(","));
-            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-            let _ = s.write_all(resp.as_bytes());
+            let st = state.clone();
+            thread::spawn(move || web_handle(stream, st));
         }
     });
     Ok(())
@@ -1640,7 +2249,7 @@ fn service_run(c: &Config, logger: &Logger, progress: bool) -> R<()> {
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let start = Instant::now();
     if cfg.flag(None, "web_enabled") {
-        web_start(Arc::new(cfg.clone()), errors.clone(), start)?;
+        web_start(&cfg, errors.clone(), start)?;
     }
     let mut states: BTreeMap<String, HostState> = BTreeMap::new();
     for h in &cfg.hosts { states.insert(h.name.clone(), HostState { last_up: None, pending: None, fails: 0, quarantined: false }); }
@@ -1803,7 +2412,14 @@ fn print_protocols() {
         ("kubectl", "exec_command template, CLI session"),
         ("docker", "exec_command template, CLI session"),
         ("exec", "run exec_command template with {host} {port} {user} {password}"),
-        ("local", "capture_source=local uses ffmpeg screen input"),
+        ("xrdp", "alias of rdp with full xfreerdp flags"),
+        ("ftps", "curl ftp over TLS"), ("ldaps", "curl ldap over TLS"),
+        ("imaps", "curl imap over TLS"), ("pop3s", "curl pop3 over TLS"),
+        ("smtps", "curl smtp over TLS"), ("webdav", "curl webdav probe"),
+        ("smb", "smbclient share list"), ("ipmi", "curl BMC or ipmitool"),
+        ("nx", "nxclient session"), ("ssm", "aws ssm start-session"),
+        ("gcloud", "gcloud compute ssh"), ("tsh", "teleport tsh ssh"),
+        ("mosh", "mosh session"), ("local", "capture_source=local uses ffmpeg screen input"),
     ];
     for (p, d) in rows { println!("  {:<12} {}", p, d); }
 }
