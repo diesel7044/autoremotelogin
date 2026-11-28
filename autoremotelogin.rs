@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = "2.0.0";
 const DEFAULT_CONFIG: &str = "autoremotelogin.conf.txt";
 
 // name, default, description
@@ -22,7 +22,7 @@ const SPECS: &[(&str, &str, &str)] = &[
     ("config_version", "1", "Configuration schema version"),
     ("enabled", "true", "Enable this host or global feature"),
     ("protocol", "vnc", "vnc, ssh, rdp, http, https, telnet, exec, or alias"),
-    ("auth_type", "ard30", "ard30, none, pubkey, password, bearer, or exec"),
+    ("auth_type", "ard30", "ard30, vncauth, none, pubkey, password, bearer, form, ntlm, community"),
     ("host", "192.0.2.10", "Primary address used for the connection"),
     ("hostname", "", "DNS name; resolved first when present"),
     ("tailscale_ip", "", "Tailscale address discovered by autologin"),
@@ -93,7 +93,20 @@ const SPECS: &[(&str, &str, &str)] = &[
     ("max_parallel", "8", "Maximum concurrent tasks"),
     ("notify_webhook", "", "Optional webhook URL for failures"),
     ("auto_repair", "false", "Allow guarded automatic repair actions"),
-    ("exec_command", "", "Command template for protocol exec"),
+    ("exec_command", "", "Command template for protocol exec, docker, kubectl"),
+    ("http_method", "GET", "HTTP method used by http and https probes"),
+    ("http_body", "", "HTTP request body, used for form login"),
+    ("auth_scheme", "basic", "basic, digest, bearer, form, ntlm, community"),
+    ("form_user_field", "username", "Form field name for the user"),
+    ("form_pass_field", "password", "Form field name for the password"),
+    ("login_prompt_user", "login:", "Expected username prompt for telnet and serial"),
+    ("login_prompt_pass", "Password:", "Expected password prompt for telnet and serial"),
+    ("snmp_version", "2c", "SNMP version for snmpget"),
+    ("db_name", "", "Database name for postgres and mysql"),
+    ("mqtt_topic", "autoremotelogin/probe", "MQTT topic for the login probe"),
+    ("capture_source", "vnc", "vnc, local, or none for recording input"),
+    ("local_capture_input", "1:none", "ffmpeg input for capture_source=local"),
+    ("local_capture_format", "auto", "auto, avfoundation, x11grab, or lavfi"),
 ];
 
 const TEMPLATE: &str = r#"# autoremotelogin configuration template (ASCII, English).
@@ -183,6 +196,19 @@ max_parallel          = 8
 notify_webhook        =
 auto_repair           = false
 exec_command          =
+http_method           = GET
+http_body             =
+auth_scheme           = basic
+form_user_field       = username
+form_pass_field       = password
+login_prompt_user     = login:
+login_prompt_pass     = Password:
+snmp_version          = 2c
+db_name               =
+mqtt_topic            = autoremotelogin/probe
+capture_source        = vnc
+local_capture_input   = 1:none
+local_capture_format  = auto
 
 # Missing keys are taken from [defaults]. Add as many [host "name"] blocks as needed.
 [host "mac-build-01"]
@@ -222,6 +248,139 @@ port                  = 443
 username              = monitor
 password_env          = LAB_HTTP_TOKEN
 login_delay           = 30
+
+[host "vnc-classic-01"]
+protocol              = vnc
+auth_type             = vncauth
+host                  = 192.0.2.31
+port                  = 5901
+username              = viewer
+password_env          = VNC_CLASSIC_PASS
+
+[host "telnet-switch-01"]
+protocol              = telnet
+host                  = 192.0.2.32
+port                  = 23
+username              = admin
+password_env          = TELNET_PASS
+login_prompt_user     = Username:
+login_prompt_pass     = Password:
+
+[host "ftp-01"]
+protocol              = ftp
+auth_type             = basic
+host                  = 198.51.100.31
+port                  = 21
+username              = ftpuser
+password_env          = FTP_PASS
+
+[host "smtp-01"]
+protocol              = smtp
+host                  = 198.51.100.32
+port                  = 587
+username              = mailuser
+password_env          = SMTP_PASS
+
+[host "imap-01"]
+protocol              = imap
+host                  = 198.51.100.33
+port                  = 993
+username              = mailuser
+password_env          = IMAP_PASS
+
+[host "pop3-01"]
+protocol              = pop3
+host                  = 198.51.100.34
+port                  = 995
+username              = mailuser
+password_env          = POP3_PASS
+
+[host "ldap-01"]
+protocol              = ldap
+host                  = 198.51.100.35
+port                  = 389
+username              = cn=admin,dc=example,dc=test
+password_env          = LDAP_PASS
+
+[host "snmp-01"]
+protocol              = snmp
+auth_type             = community
+host                  = 198.51.100.36
+port                  = 161
+username              = monitor
+password              = public
+
+[host "winrm-01"]
+protocol              = winrm
+auth_type             = ntlm
+host                  = 198.51.100.37
+port                  = 5985
+username              = admin
+password_env          = WINRM_PASS
+
+[host "mqtt-01"]
+protocol              = mqtt
+host                  = 203.0.113.31
+port                  = 1883
+username              = broker
+password_env          = MQTT_PASS
+mqtt_topic            = autoremotelogin/probe
+
+[host "redis-01"]
+protocol              = redis
+host                  = 203.0.113.32
+port                  = 6379
+username              = default
+password_env          = REDIS_PASS
+
+[host "postgres-01"]
+protocol              = postgres
+host                  = 203.0.113.33
+port                  = 5432
+username              = postgres
+password_env          = PG_PASS
+db_name               = postgres
+
+[host "mysql-01"]
+protocol              = mysql
+host                  = 203.0.113.34
+port                  = 3306
+username              = root
+password_env          = MYSQL_PASS
+db_name               = mysql
+
+[host "spice-01"]
+protocol              = spice
+host                  = 203.0.113.35
+port                  = 5930
+username              = viewer
+password_env          = SPICE_PASS
+disconnect_delay      = 2
+
+[host "x11-01"]
+protocol              = x11
+host                  = 203.0.113.36
+port                  = 22
+username              = desktop
+ssh_key_path          = ~/.ssh/id_ed25519
+
+[host "k8s-pod-01"]
+protocol              = kubectl
+host                  = 203.0.113.37
+exec_command          = kubectl -n default exec deploy/app -c app -- sh -c 'echo {user}@{host}'
+
+[host "docker-01"]
+protocol              = docker
+host                  = 203.0.113.38
+exec_command          = docker exec app sh -c 'echo {user}@{host}'
+
+[host "local-screen-01"]
+protocol              = exec
+enabled               = false
+capture_source        = local
+capture_enabled       = true
+local_capture_input   = 1:none
+# On Linux use: local_capture_input = :0.0
 "#;
 
 #[derive(Clone, Debug)]
@@ -538,6 +697,105 @@ fn aes_ecb_encrypt(data: &[u8], key: &[u8; 16]) -> Vec<u8> {
     out
 }
 
+// ---------------- DES for classic VNC Auth (type 2) ----------------
+
+const IP: [u8; 64] = [
+58,50,42,34,26,18,10,2,60,52,44,36,28,20,12,4,62,54,46,38,30,22,14,6,64,56,48,40,32,24,16,8,
+57,49,41,33,25,17,9,1,59,51,43,35,27,19,11,3,61,53,45,37,29,21,13,5,63,55,47,39,31,23,15,7];
+const FP: [u8; 64] = [
+40,8,48,16,56,24,64,32,39,7,47,15,55,23,63,31,38,6,46,14,54,22,62,30,37,5,45,13,53,21,61,29,
+36,4,44,12,52,20,60,28,35,3,43,11,51,19,59,27,34,2,42,10,50,18,58,26,33,1,41,9,49,17,57,25];
+const E: [u8; 48] = [
+32,1,2,3,4,5,4,5,6,7,8,9,8,9,10,11,12,13,12,13,14,15,16,17,
+16,17,18,19,20,21,20,21,22,23,24,25,24,25,26,27,28,29,28,29,30,31,32,1];
+const PBOX: [u8; 32] = [
+16,7,20,21,29,12,28,17,1,15,23,26,5,18,31,10,2,8,24,14,32,27,3,9,19,13,30,6,22,11,4,25];
+const PC1: [u8; 56] = [
+57,49,41,33,25,17,9,1,58,50,42,34,26,18,10,2,59,51,43,35,27,19,11,3,60,52,44,36,
+63,55,47,39,31,23,15,7,62,54,46,38,30,22,14,6,61,53,45,37,29,21,13,5,28,20,12,4];
+const PC2: [u8; 48] = [
+14,17,11,24,1,5,3,28,15,6,21,10,23,19,12,4,26,8,16,7,27,20,13,2,
+41,52,31,37,47,55,30,40,51,45,33,48,44,49,39,56,34,53,46,42,50,36,29,32];
+const SHIFTS: [u8; 16] = [1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1];
+const DSBOX: [[u8; 64]; 8] = [
+[14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7,0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8,
+ 4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0,15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13],
+[15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10,3,13,4,7,15,2,8,14,12,0,1,10,6,9,11,5,
+ 0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15,13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9],
+[10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8,13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1,
+ 13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7,1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12],
+[7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15,13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9,
+ 10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4,3,15,0,6,10,1,13,8,9,4,5,11,12,7,2,14],
+[2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9,14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6,
+ 4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14,11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3],
+[12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11,10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8,
+ 9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6,4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13],
+[4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1,13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6,
+ 1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2,6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12],
+[13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7,1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2,
+ 7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8,2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11],
+];
+
+fn des_permute(x: u64, table: &[u8], in_bits: usize) -> u64 {
+    let mut out = 0u64;
+    for &t in table {
+        out = (out << 1) | ((x >> (in_bits - t as usize)) & 1);
+    }
+    out
+}
+
+fn des_rot28(x: u32, n: u8) -> u32 {
+    ((x << n) | (x >> (28 - n))) & 0x0fff_ffff
+}
+
+fn des_rounds(key: u64) -> [u64; 16] {
+    let k56 = des_permute(key, &PC1, 64);
+    let mut c = (k56 >> 28) as u32 & 0x0fff_ffff;
+    let mut d = k56 as u32 & 0x0fff_ffff;
+    let mut keys = [0u64; 16];
+    for i in 0..16 {
+        c = des_rot28(c, SHIFTS[i]); d = des_rot28(d, SHIFTS[i]);
+        keys[i] = des_permute(((c as u64) << 28) | d as u64, &PC2, 56);
+    }
+    keys
+}
+
+fn des_f(r: u32, k: u64) -> u32 {
+    let e = des_permute(r as u64, &E, 32) ^ k;
+    let mut out = 0u32;
+    for i in 0..8 {
+        let six = ((e >> (42 - 6 * i)) & 0x3f) as usize;
+        let row = ((six & 0x20) >> 4) | (six & 1);
+        let col = (six >> 1) & 0x0f;
+        out = (out << 4) | DSBOX[i][row * 16 + col] as u32;
+    }
+    des_permute(out as u64, &PBOX, 32) as u32
+}
+
+fn des_encrypt_block(block: u64, keys: &[u64; 16]) -> u64 {
+    let ip = des_permute(block, &IP, 64);
+    let mut l = (ip >> 32) as u32; let mut r = ip as u32;
+    for k in keys {
+        let t = r; r = l ^ des_f(r, *k); l = t;
+    }
+    des_permute(((r as u64) << 32) | l as u64, &FP, 64)
+}
+
+fn vnc_des_response(challenge: &[u8; 16], password: &str) -> [u8; 16] {
+    let mut k = [0u8; 8];
+    let raw = password.as_bytes();
+    let n = raw.len().min(8);
+    k[..n].copy_from_slice(&raw[..n]);
+    for x in k.iter_mut() { *x = x.reverse_bits(); }
+    let key = u64::from_be_bytes(k);
+    let rk = des_rounds(key);
+    let a = u64::from_be_bytes(challenge[0..8].try_into().unwrap());
+    let b = u64::from_be_bytes(challenge[8..16].try_into().unwrap());
+    let oa = des_encrypt_block(a, &rk).to_be_bytes();
+    let ob = des_encrypt_block(b, &rk).to_be_bytes();
+    let mut out = [0u8; 16]; out[..8].copy_from_slice(&oa); out[8..].copy_from_slice(&ob); out
+}
+
 // ---------------- random ----------------
 
 struct Rng { state: u64 }
@@ -827,13 +1085,22 @@ fn vnc_open(c: &Config, host: &Host, auth: &str) -> R<Vnc> {
         }
         s.write_all(&[30]).ok(); s.flush().ok();
         ard_auth(&mut s, &c.get(Some(host), "username"), &get_password(c, host))?;
+    } else if auth == "vncauth" || auth == "des" {
+        if !types.contains(&2) { return Err(AppError::new("E_AUTH_FAILED", "server does not offer VNC Auth type 2").with(&addr, "supported: ard30, vncauth, none")); }
+        s.write_all(&[2]).ok(); s.flush().ok();
+        let ch = read_exact(&mut s, 16)?;
+        let mut challenge = [0u8; 16]; challenge.copy_from_slice(&ch);
+        let response = vnc_des_response(&challenge, &get_password(c, host));
+        s.write_all(&response).ok(); s.flush().ok();
+        let r = read_u32(&mut s)?;
+        if r != 0 { return Err(AppError::new("E_AUTH_FAILED", format!("VNC Auth rejected: {}", r)).with(&addr, "check password, max 8 characters")); }
     } else if auth == "none" || auth.is_empty() {
-        if !types.contains(&1) { return Err(AppError::new("E_AUTH_FAILED", "server does not offer None auth").with(&addr, "set auth_type=ard30 for macOS ARD")); }
+        if !types.contains(&1) { return Err(AppError::new("E_AUTH_FAILED", "server does not offer None auth").with(&addr, "set auth_type=ard30 or vncauth")); }
         s.write_all(&[1]).ok(); s.flush().ok();
         let r = read_u32(&mut s)?;
         if r != 0 { return Err(AppError::new("E_AUTH_FAILED", format!("security result {}", r))); }
     } else {
-        return Err(AppError::new("E_PROTO_UNSUPPORTED", format!("VNC auth_type {} is not implemented in v1", auth)).with(&addr, "supported: ard30, none"));
+        return Err(AppError::new("E_PROTO_UNSUPPORTED", format!("VNC auth_type {}", auth)).with(&addr, "supported: ard30, vncauth, none"));
     }
     s.write_all(&[1]).ok(); s.flush().ok();
     let w = read_u16(&mut s)?; let h = read_u16(&mut s)?;
@@ -946,46 +1213,99 @@ fn do_login(c: &Config, h: &Host, progress: bool) -> R<()> {
             let mut v = vnc_open(c, h, &auth)?;
             let _ = &mut v;
         }
-        "ssh" | "sftp" | "scp" | "kubectl" | "docker" => {
+        "ssh" | "sftp" | "scp" | "x11" => {
             let mut args: Vec<String> = vec!["-o".into(), "BatchMode=yes".into(), "-o".into(), format!("ConnectTimeout={}", c.secs(Some(h),"connect_timeout").max(1))];
             if !pass.is_empty() {
                 args = vec!["-p".into(), pass.clone(), "ssh".into(), "-o".into(), "StrictHostKeyChecking=no".into()];
             } else if !c.get(Some(h), "ssh_key_path").is_empty() {
                 args.push("-i".into()); args.push(expand_home(&c.get(Some(h), "ssh_key_path")));
             }
+            if proto == "x11" { args.push("-X".into()); }
             args.push(format!("{}@{}", user, host));
             if proto == "sftp" || proto == "scp" { args.push("--".into()); args.push("true".into()); }
             else { args.push("true".into()); }
             run_command("ssh", &args, &host, progress)?;
         }
-        "rdp" | "winrm" | "smb" => {
-            let client = if Command::new("xfreerdp").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() { "xfreerdp" } else { "rdesktop" };
-            let mut args = vec![format!("/v:{}", host), format!("/u:{}", user), format!("/p:{}", pass), "/cert:ignore".into()];
-            if port != 3389 { args.push(format!("/port:{}", port)); }
+        "rdp" | "smb" | "spice" => {
+            let (client, mut args) = if proto == "spice" {
+                ("spicy", vec!["-h".into(), host.clone(), "-p".into(), port.to_string(), "-w".into(), pass.clone()])
+            } else {
+                let cname = if Command::new("xfreerdp").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() { "xfreerdp" } else { "rdesktop" };
+                (cname, vec![format!("/v:{}", host), format!("/u:{}", user), format!("/p:{}", pass), "/cert:ignore".into()])
+            };
+            if proto != "spice" && port != 3389 { args.push(format!("/port:{}", port)); }
             let delay = c.secs(Some(h), "disconnect_delay");
             let mut child = Command::new(client).args(&args).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-                .map_err(|e| AppError::new("E_PROTO_UNSUPPORTED", format!("{}: {}", client, e)).with(&host, "install freerdp or xfreerdp"))?;
+                .map_err(|e| AppError::new("E_PROTO_UNSUPPORTED", format!("{}: {}", client, e)).with(&host, "install freerdp or spicy"))?;
             thread::sleep(Duration::from_secs(delay));
             let _ = child.kill(); let _ = child.wait();
         }
-        "http" | "https" | "redfish" | "ipmi" | "ldap" | "snmp" => {
-            let scheme = if proto == "http" { "http" } else { "https" };
-            let url = format!("{}://{}:{}/", scheme, host, port);
+        "http" | "https" | "redfish" | "ipmi" | "ldap" | "ftp" | "smtp" | "imap" | "pop3" | "winrm" => {
+            let scheme = match proto.as_str() {
+                "http" => "http", "ftp" => "ftp", "smtp" => "smtp", "imap" => "imap",
+                "pop3" => "pop3", "ldap" => "ldap", _ => "https",
+            };
+            let url = if proto == "winrm" { format!("http://{}:{}/wsman", host, port) } else { format!("{}://{}:{}/", scheme, host, port) };
+            let method = c.get(Some(h), "http_method");
             let mut args = vec!["-sS".into(), "-o".into(), "/dev/null".into(), "-w".into(), "%{http_code}".into()];
-            if auth == "bearer" { args.push("-H".into()); args.push(format!("Authorization: Bearer {}", pass)); }
-            else if !user.is_empty() { args.push("-u".into()); args.push(format!("{}:{}", user, pass)); }
+            if proto == "winrm" || auth == "ntlm" { args.push("--ntlm".into()); args.push("-u".into()); args.push(format!("{}:{}", user, pass)); }
+            else if auth == "bearer" { args.push("-H".into()); args.push(format!("Authorization: Bearer {}", pass)); }
+            else if auth == "digest" { args.push("--digest".into()); args.push("-u".into()); args.push(format!("{}:{}", user, pass)); }
+            else if auth == "form" {
+                let body = if c.get(Some(h), "http_body").is_empty() {
+                    format!("{}={}&{}={}", c.get(Some(h), "form_user_field"), user, c.get(Some(h), "form_pass_field"), pass)
+                } else { c.get(Some(h), "http_body") };
+                args.push("-X".into()); args.push(method.clone());
+                args.push("--data".into()); args.push(body);
+            } else if !user.is_empty() { args.push("-u".into()); args.push(format!("{}:{}", user, pass)); }
+            if method != "GET" && auth != "form" { args.push("-X".into()); args.push(method); }
+            if !c.get(Some(h), "http_body").is_empty() && auth != "form" { args.push("--data".into()); args.push(c.get(Some(h), "http_body")); }
             if !c.get(Some(h), "proxy").is_empty() { args.push("--proxy".into()); args.push(c.get(Some(h), "proxy")); }
+            if proto == "ftp" || proto == "smtp" || proto == "imap" || proto == "pop3" || proto == "ldap" { args.push("--user".into()); args.push(format!("{}:{}", user, pass)); }
             args.push(url);
             let out = Command::new("curl").args(&args).output()
                 .map_err(|e| AppError::new("E_PROTO_UNSUPPORTED", format!("curl: {}", e)))?;
             if !out.status.success() { return Err(AppError::new("E_AUTH_FAILED", "curl failed").with(&host, "check url and credentials")); }
         }
-        "telnet" | "serial" => {
-            connect(&host, port, c.secs(Some(h), "connect_timeout").max(1))?;
+        "snmp" => {
+            let args = vec!["-v".into(), c.get(Some(h), "snmp_version"), "-c".into(), pass, host.clone()];
+            run_command("snmpget", &args, &host, progress)?;
         }
-        "exec" => {
+        "mqtt" => {
+            let args = vec!["-h".into(), host.clone(), "-p".into(), port.to_string(), "-u".into(), user,
+                "-P".into(), pass, "-t".into(), c.get(Some(h), "mqtt_topic"), "-m".into(), "probe".into()];
+            run_command("mosquitto_pub", &args, &host, progress)?;
+        }
+        "redis" => {
+            let args = vec!["-h".into(), host.clone(), "-p".into(), port.to_string(), "-a".into(), pass, "PING".into()];
+            run_command("redis-cli", &args, &host, progress)?;
+        }
+        "postgres" | "mysql" => {
+            let st = if proto == "postgres" {
+                let url = format!("postgres://{}:{}@{}:{}/{}", user, pass, host, port, c.get(Some(h), "db_name"));
+                Command::new("psql").arg(url).arg("-c").arg("select 1").status()
+            } else {
+                Command::new("mysql").arg("-h").arg(&host).arg("-P").arg(port.to_string())
+                    .arg("-u").arg(&user).arg(format!("-p{}", pass)).arg("-e").arg("select 1").status()
+            };
+            let st = st.map_err(|e| AppError::new("E_PROTO_UNSUPPORTED", format!("db client: {}", e)))?;
+            if !st.success() { return Err(AppError::new("E_AUTH_FAILED", "database auth failed")); }
+        }
+        "telnet" | "serial" => {
+            let mut s = connect(&host, port, c.secs(Some(h), "connect_timeout").max(1))?;
+            s.set_read_timeout(Some(Duration::from_millis(300))).ok();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            s.write_all(format!("{}\n", user).as_bytes()).ok();
+            thread::sleep(Duration::from_millis(200));
+            let _ = s.read(&mut buf);
+            s.write_all(format!("{}\n", pass).as_bytes()).ok();
+            thread::sleep(Duration::from_millis(200));
+            let _ = s.read(&mut buf);
+        }
+        "docker" | "kubectl" | "exec" => {
             let tpl = c.get(Some(h), "exec_command");
-            if tpl.is_empty() { return Err(AppError::new("E_PROTO_UNSUPPORTED", "exec_command is empty")); }
+            if tpl.is_empty() { return Err(AppError::new("E_PROTO_UNSUPPORTED", "exec_command is empty").with(&host, "set exec_command for docker or kubectl")); }
             let cmd = tpl.replace("{host}", &host).replace("{port}", &port.to_string())
                 .replace("{user}", &user).replace("{password}", &pass)
                 .replace("{timeout}", &c.get(Some(h), "connect_timeout"));
@@ -1033,7 +1353,58 @@ fn probe_encoder(c: &Config) -> String {
     "mpeg4".to_string()
 }
 
+fn capture_local(c: &Config, h: &Host, progress: bool) -> R<()> {
+    let dir = PathBuf::from(c.get(Some(h), "capture_path"));
+    fs::create_dir_all(&dir).ok();
+    let free = free_space(&dir)?;
+    let pct = c.num(Some(h), "capture_free_space_percent").max(1);
+    let configured = c.num(Some(h), "capture_max_mb") * 1024 * 1024;
+    let max_bytes = if configured > 0 { configured.min(free * pct / 100) } else { free * pct / 100 };
+    if max_bytes < 1024 * 1024 { return Err(AppError::new("E_CAPTURE_DISK_LOW", "less than 1 MiB allowed")); }
+    let fps = c.num(Some(h), "capture_fps").max(1).min(120);
+    let encoder = probe_encoder(c);
+    let stamp = now_secs();
+    let out = dir.join(format!("local_{}_{}.mp4", h.name, stamp));
+    let mut ff = Command::new(c.get(None, "ffmpeg_path"));
+    ff.arg("-y").arg("-loglevel").arg("error");
+    let want_fmt = c.get(Some(h), "local_capture_format");
+    let (fmt, input) = if want_fmt == "auto" {
+        if cfg!(target_os = "macos") { ("avfoundation".to_string(), c.get(Some(h), "local_capture_input")) }
+        else { ("x11grab".to_string(), ":0.0".to_string()) }
+    } else { (want_fmt, c.get(Some(h), "local_capture_input")) };
+    ff.arg("-f").arg(&fmt).arg("-r").arg(fps.to_string()).arg("-i").arg(&input);
+    if c.num(Some(h), "capture_width") > 0 && c.num(Some(h), "capture_height") > 0 {
+        ff.arg("-s").arg(format!("{}x{}", c.num(Some(h), "capture_width"), c.num(Some(h), "capture_height")));
+    }
+    ff.arg("-c:v").arg(&encoder);
+    if encoder == "libx264" { ff.arg("-preset").arg("ultrafast"); }
+    if encoder == "mpeg4" { ff.arg("-q:v").arg("5"); }
+    let secs = c.secs(Some(h), "capture_max_seconds");
+    if secs > 0 { ff.arg("-t").arg(secs.to_string()); }
+    ff.arg("-fs").arg(max_bytes.to_string()).arg(&out);
+    let mut child = ff.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| AppError::new("E_FFMPEG", format!("spawn ffmpeg: {}", e)))?;
+    let check = Duration::from_secs(c.secs(Some(h), "capture_check_every_mb").max(1) * 10);
+    let mut last = Instant::now();
+    loop {
+        if secs > 0 && last.elapsed() >= Duration::from_secs(secs) { break; }
+        thread::sleep(Duration::from_millis(500));
+        if last.elapsed() >= check {
+            last = Instant::now();
+            let sz = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            if sz >= max_bytes || free_space(&dir).unwrap_or(0) < 64 * 1024 * 1024 { if progress { println!("capture stop: disk limit"); } break; }
+        }
+        if child.try_wait().ok().flatten().is_some() { break; }
+    }
+    let _ = child.kill(); let _ = child.wait();
+    if fs::metadata(&out).is_err() { return Err(AppError::new("E_FFMPEG", "ffmpeg produced no file; check local_capture_format and input").with(&h.name, "on macOS allow Screen Recording for the terminal")); }
+    retention(&dir, c.secs(Some(h), "capture_retention_days"))?;
+    if progress { println!("capture saved {}", out.display()); }
+    Ok(())
+}
+
 fn capture(c: &Config, h: &Host, progress: bool) -> R<()> {
+    if c.get(Some(h), "capture_source") == "local" { return capture_local(c, h, progress); }
     let dir = PathBuf::from(c.get(Some(h), "capture_path"));
     fs::create_dir_all(&dir).ok();
     let free = free_space(&dir)?;
@@ -1159,9 +1530,12 @@ fn autologin(cfg_path: &Path, args: &[String], dry: bool, json: bool) -> R<()> {
 
 fn default_port(proto: &str) -> u16 {
     match proto.to_ascii_lowercase().as_str() {
-        "ssh"|"sftp"|"scp" => 22, "rdp"|"winrm"|"smb" => 3389,
+        "ssh"|"sftp"|"scp"|"x11" => 22, "rdp"|"smb" => 3389, "spice" => 5930,
         "http" => 80, "https"|"redfish"|"ipmi" => 443, "telnet" => 23,
-        "ldap" => 389, "snmp" => 161, _ => 5900,
+        "ftp" => 21, "smtp" => 587, "imap" => 993, "pop3" => 995,
+        "ldap" => 389, "snmp" => 161, "winrm" => 5985, "mqtt" => 1883,
+        "redis" => 6379, "postgres" => 5432, "mysql" => 3306,
+        "serial"|"kubectl"|"docker"|"exec"|"local" => 0, _ => 5900,
     }
 }
 
@@ -1405,23 +1779,31 @@ fn print_help() {
 
 fn print_protocols() {
     let rows = [
-        ("vnc", "RFB, ARD type 30 or None auth, native Rust client"),
+        ("vnc", "native RFB client: ard30, vncauth, none"),
         ("ard", "alias of vnc with auth_type=ard30"),
-        ("rfb", "alias of vnc"), ("proxmox", "alias of vnc for Proxmox console"),
-        ("vmware", "alias of vnc for VMware console"),
+        ("rfb", "alias of vnc"), ("proxmox", "vnc for Proxmox console"),
+        ("vmware", "vnc for VMware console"),
         ("ssh", "system ssh client, password or key"),
-        ("sftp", "ssh adapter with key interaction disabled"),
-        ("scp", "ssh adapter with key interaction disabled"),
-        ("rdp", "xfreerdp or rdesktop client"),
-        ("winrm", "rdp adapter placeholder, needs external client"),
-        ("smb", "rdp adapter placeholder, needs external client"),
-        ("http", "curl GET auth probe"), ("https", "curl GET auth probe"),
-        ("redfish", "https adapter for BMC"), ("ipmi", "https adapter for BMC"),
-        ("ldap", "https adapter placeholder"), ("snmp", "https adapter placeholder"),
-        ("telnet", "TCP connect probe"), ("serial", "TCP connect probe"),
-        ("kubectl", "ssh adapter wrapper for CLI sessions"),
-        ("docker", "ssh adapter wrapper for CLI sessions"),
+        ("sftp", "ssh adapter with non-interactive probe"),
+        ("scp", "ssh adapter with non-interactive probe"),
+        ("x11", "ssh with X11 forwarding"),
+        ("rdp", "xfreerdp or rdesktop client"), ("smb", "rdp client adapter"),
+        ("spice", "spicy client with keepalive disconnect"),
+        ("http", "curl probe, basic/digest/bearer/form"),
+        ("https", "curl probe, basic/digest/bearer/form"),
+        ("redfish", "https probe for BMC"), ("ipmi", "https probe for BMC"),
+        ("ldap", "curl ldap bind probe"), ("ftp", "curl ftp login probe"),
+        ("smtp", "curl smtp auth probe"), ("imap", "curl imap auth probe"),
+        ("pop3", "curl pop3 auth probe"), ("winrm", "curl NTLM probe on 5985"),
+        ("snmp", "snmpget with community"),
+        ("telnet", "TCP login with user and password lines"),
+        ("serial", "TCP serial bridge login"),
+        ("mqtt", "mosquitto_pub auth probe"), ("redis", "redis-cli AUTH and PING"),
+        ("postgres", "psql login probe"), ("mysql", "mysql login probe"),
+        ("kubectl", "exec_command template, CLI session"),
+        ("docker", "exec_command template, CLI session"),
         ("exec", "run exec_command template with {host} {port} {user} {password}"),
+        ("local", "capture_source=local uses ffmpeg screen input"),
     ];
     for (p, d) in rows { println!("  {:<12} {}", p, d); }
 }
@@ -1436,6 +1818,10 @@ fn selftest() -> R<()> {
     let exp_ct = [0x66,0xe9,0x4b,0xd4,0xef,0x8a,0x2c,0x3b,0x88,0x4c,0xfa,0x59,0xca,0x34,0x2b,0x2e];
     if ct != exp_ct { return Err(AppError::new("E_SCHEDULE_INVALID", "AES vector failed")); }
     println!("aes zero key vector ok");
+    let rkd = des_rounds(0x133457799bbcdff1);
+    let dc = des_encrypt_block(0x0123456789abcdef, &rkd);
+    if dc != 0x85e813540f0ab405 { return Err(AppError::new("E_SCHEDULE_INVALID", "DES vector failed")); }
+    println!("des vector ok");
     let m = Big::from_be(&[0xff,0xff]); let g = Big::from_u64(2);
     let r = g.pow_mod(10, &m);
     if r.to_be(2) != [0x04,0x00] { return Err(AppError::new("E_SCHEDULE_INVALID", "modpow vector failed")); }

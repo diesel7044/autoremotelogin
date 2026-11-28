@@ -85,6 +85,19 @@ max_parallel          = 8
 notify_webhook        =
 auto_repair           = false
 exec_command          =
+http_method           = GET
+http_body             =
+auth_scheme           = basic
+form_user_field       = username
+form_pass_field       = password
+login_prompt_user     = login:
+login_prompt_pass     = Password:
+snmp_version          = 2c
+db_name               =
+mqtt_topic            = autoremotelogin/probe
+capture_source        = vnc
+local_capture_input   = 1:none
+local_capture_format  = auto
 
 # Missing keys are taken from [defaults]. Add as many [host "name"] blocks as needed.
 [host "mac-build-01"]
@@ -124,3 +137,136 @@ port                  = 443
 username              = monitor
 password_env          = LAB_HTTP_TOKEN
 login_delay           = 30
+
+[host "vnc-classic-01"]
+protocol              = vnc
+auth_type             = vncauth
+host                  = 192.0.2.31
+port                  = 5901
+username              = viewer
+password_env          = VNC_CLASSIC_PASS
+
+[host "telnet-switch-01"]
+protocol              = telnet
+host                  = 192.0.2.32
+port                  = 23
+username              = admin
+password_env          = TELNET_PASS
+login_prompt_user     = Username:
+login_prompt_pass     = Password:
+
+[host "ftp-01"]
+protocol              = ftp
+auth_type             = basic
+host                  = 198.51.100.31
+port                  = 21
+username              = ftpuser
+password_env          = FTP_PASS
+
+[host "smtp-01"]
+protocol              = smtp
+host                  = 198.51.100.32
+port                  = 587
+username              = mailuser
+password_env          = SMTP_PASS
+
+[host "imap-01"]
+protocol              = imap
+host                  = 198.51.100.33
+port                  = 993
+username              = mailuser
+password_env          = IMAP_PASS
+
+[host "pop3-01"]
+protocol              = pop3
+host                  = 198.51.100.34
+port                  = 995
+username              = mailuser
+password_env          = POP3_PASS
+
+[host "ldap-01"]
+protocol              = ldap
+host                  = 198.51.100.35
+port                  = 389
+username              = cn=admin,dc=example,dc=test
+password_env          = LDAP_PASS
+
+[host "snmp-01"]
+protocol              = snmp
+auth_type             = community
+host                  = 198.51.100.36
+port                  = 161
+username              = monitor
+password              = public
+
+[host "winrm-01"]
+protocol              = winrm
+auth_type             = ntlm
+host                  = 198.51.100.37
+port                  = 5985
+username              = admin
+password_env          = WINRM_PASS
+
+[host "mqtt-01"]
+protocol              = mqtt
+host                  = 203.0.113.31
+port                  = 1883
+username              = broker
+password_env          = MQTT_PASS
+mqtt_topic            = autoremotelogin/probe
+
+[host "redis-01"]
+protocol              = redis
+host                  = 203.0.113.32
+port                  = 6379
+username              = default
+password_env          = REDIS_PASS
+
+[host "postgres-01"]
+protocol              = postgres
+host                  = 203.0.113.33
+port                  = 5432
+username              = postgres
+password_env          = PG_PASS
+db_name               = postgres
+
+[host "mysql-01"]
+protocol              = mysql
+host                  = 203.0.113.34
+port                  = 3306
+username              = root
+password_env          = MYSQL_PASS
+db_name               = mysql
+
+[host "spice-01"]
+protocol              = spice
+host                  = 203.0.113.35
+port                  = 5930
+username              = viewer
+password_env          = SPICE_PASS
+disconnect_delay      = 2
+
+[host "x11-01"]
+protocol              = x11
+host                  = 203.0.113.36
+port                  = 22
+username              = desktop
+ssh_key_path          = ~/.ssh/id_ed25519
+
+[host "k8s-pod-01"]
+protocol              = kubectl
+host                  = 203.0.113.37
+exec_command          = kubectl -n default exec deploy/app -c app -- sh -c 'echo {user}@{host}'
+
+[host "docker-01"]
+protocol              = docker
+host                  = 203.0.113.38
+exec_command          = docker exec app sh -c 'echo {user}@{host}'
+
+[host "local-screen-01"]
+protocol              = exec
+enabled               = false
+capture_source        = local
+capture_enabled       = true
+local_capture_input   = 1:none
+# On Linux use: local_capture_input = :0.0
