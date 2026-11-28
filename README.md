@@ -1,6 +1,6 @@
 # autoremotelogin
 
-Version 2.1.0. A single-file Rust service that opens and keeps remote sessions
+Version 2.2.0. A single-file Rust service that opens and keeps remote sessions
 alive, records screens, and exposes a full web UI for control.
 
 ## Why
@@ -75,6 +75,7 @@ config if that port is taken.
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /` | Dashboard with hosts, screen, input, config editor, files, logs |
+| `GET /stream?host=` | Live MJPEG stream at web_fps, 24 to 60 fps |
 | `GET /api/status` | Version, uptime, host count, sessions, errors |
 | `GET /api/hosts` | Effective host list as JSON |
 | `GET /api/protocols` | All protocol names |
@@ -99,9 +100,14 @@ config if that port is taken.
 | `GET /api/logs?lines=80` | Tail the log file |
 | `GET /api/errors` | Error code catalog |
 
-The live screen is a JPEG refreshed once per second. Clicking it sends mouse
-events to the same VNC session; the text field sends key events. This gives
-remote control in the browser without installing a VNC web client.
+The live screen is a real MJPEG stream: one long-lived ffmpeg process per host
+feeds JPEG frames into a multipart HTTP response. The browser renders
+`/stream?host=...` directly, no polling timer. `web_fps` defaults to 24 and can
+be raised to 60; `capture_fps` has the same range for MP4 recording. VNC uses
+incremental rectangle updates and a persistent framebuffer, so only changed
+pixels are decoded. Clicking the image sends pointer events and the text field
+sends key events to the same VNC session. `/shot` remains available for a
+single saved JPEG screenshot.
 
 ## Configuration
 
@@ -141,7 +147,7 @@ Important variables:
 - `capture_source`, `capture_path`, `capture_hwaccel`, `capture_fps`,
   `capture_max_seconds`, `capture_max_mb`, `capture_free_space_percent`,
   `capture_check_every_mb`, `capture_static_seconds`, `capture_retention_days`.
-- `web_enabled`, `web_bind`, `web_port`.
+- `web_enabled`, `web_bind`, `web_port`, `web_fps`.
 - `rdp_*` for the full xfreerdp feature set: auth, domain, gateway, size,
   color depth, audio, clipboard, drive, printer, smartcard, seamless app,
   keyboard, timezone, fonts, wallpaper, drag, compression, log level, extras.

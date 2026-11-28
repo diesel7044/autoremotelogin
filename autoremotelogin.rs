@@ -8,13 +8,14 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "2.1.0";
+const VERSION: &str = "2.2.0";
 const DEFAULT_CONFIG: &str = "autoremotelogin.conf.txt";
 
 // name, default, description
@@ -69,11 +70,12 @@ const SPECS: &[(&str, &str, &str)] = &[
     ("web_enabled", "false", "Start JSON status listener"),
     ("web_bind", "127.0.0.1", "Status listener bind address"),
     ("web_port", "47891", "Web UI port, uncommon by default"),
+    ("web_fps", "24", "Live browser stream frame rate, 24 to 60"),
     ("capture_enabled", "false", "Enable screen recording"),
     ("capture_path", "./captures", "Video and screenshot directory"),
     ("ffmpeg_path", "ffmpeg", "ffmpeg executable"),
     ("capture_hwaccel", "auto", "auto, videotoolbox, vaapi, nvenc, qsv, none"),
-    ("capture_fps", "15", "Recording frame rate"),
+    ("capture_fps", "24", "Recording frame rate, 24 to 60"),
     ("capture_width", "0", "Scaled width, 0 = source"),
     ("capture_height", "0", "Scaled height, 0 = source"),
     ("capture_max_seconds", "180", "Maximum recording length"),
@@ -198,11 +200,12 @@ hot_reload            = true
 web_enabled           = false
 web_bind              = 127.0.0.1
 web_port              = 47891
+web_fps               = 24
 capture_enabled       = false
 capture_path          = ./captures
 ffmpeg_path           = ffmpeg
 capture_hwaccel       = auto
-capture_fps           = 15
+capture_fps           = 24
 capture_width         = 0
 capture_height        = 0
 capture_max_seconds   = 180
@@ -577,6 +580,10 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r")
 }
 
+fn safe_name(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
@@ -944,6 +951,14 @@ fn vnc_des_response(challenge: &[u8; 16], password: &str) -> [u8; 16] {
 
 // ---------------- random ----------------
 
+fn secure_random_u64() -> u64 {
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let mut b = [0u8; 8];
+        if f.read_exact(&mut b).is_ok() { return u64::from_ne_bytes(b); }
+    }
+    Rng::new().next_u64()
+}
+
 struct Rng { state: u64 }
 impl Rng {
     fn new() -> Rng {
@@ -1081,7 +1096,7 @@ impl Drop for ConfigLock { fn drop(&mut self) { let _ = fs::remove_file(&self.pa
 fn config_set_key(path: &Path, host_name: Option<&str>, key: &str, value: &str, dry: bool) -> R<String> {
     let lock = ConfigLock::acquire(path, 10)?;
     let _ = &lock;
-    let text = fs::read_to_string(path).unwrap_or_default();
+    let text = fs::read_to_string(path).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("read {}: {}", path.display(), e)))?;
     let want = match host_name { Some(n) => format!("host \"{}\"", n), None => "defaults".to_string() };
     let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
     let mut section: Option<String> = None;
@@ -1095,10 +1110,13 @@ fn config_set_key(path: &Path, host_name: Option<&str>, key: &str, value: &str, 
             if inner == want { start = Some(i + 1); end = lines.len(); }
         }
     }
-    let begin = match start { Some(x) => x, None => {
-        lines.push(String::new()); lines.push(format!("[{}]", want));
-        lines.len() - 1
-    } };
+    let (begin, end) = match start {
+        Some(x) => (x, end),
+        None => {
+            lines.push(String::new()); lines.push(format!("[{}]", want));
+            (lines.len() - 1, lines.len())
+        }
+    };
     let mut old = String::new();
     let mut found = false;
     for i in begin..end {
@@ -1115,37 +1133,49 @@ fn config_set_key(path: &Path, host_name: Option<&str>, key: &str, value: &str, 
     if !found { lines.insert(end, format!("{:<24} = {}", key, value)); }
     if dry { return Ok(old); }
     if let Some(p) = path.parent() { fs::create_dir_all(p).ok(); }
-    let bak_dir = PathBuf::from("./backup");
-    let _ = fs::create_dir_all(&bak_dir);
+    let backup_dir = parse_config(&text).ok().map(|c| c.get(None, "config_backup_dir")).unwrap_or_else(|| "./backup".into());
+    let bak_dir = PathBuf::from(backup_dir);
+    fs::create_dir_all(&bak_dir).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("backup dir: {}", e)))?;
     let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("config.txt");
     let bak = bak_dir.join(format!("{}.{}.bak", base, now_secs()));
-    let _ = fs::copy(path, &bak);
-    let _ = fs::copy(path, path.with_extension("bak"));
+    fs::copy(path, &bak).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("backup: {}", e)))?;
+    fs::copy(path, path.with_extension("bak")).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("backup: {}", e)))?;
     let tmp = path.with_extension("tmp");
     let mut f = File::create(&tmp).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}: {}", tmp.display(), e)))?;
-    for l in lines { writeln!(f, "{}", l).ok(); }
-    f.flush().ok(); f.sync_all().ok(); drop(f);
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("chmod: {}", e)))?;
+    for l in lines { writeln!(f, "{}", l).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("write: {}", e)))?; }
+    f.flush().map_err(|e| AppError::new("E_CONFIG_WRITE", format!("flush: {}", e)))?;
+    f.sync_all().map_err(|e| AppError::new("E_CONFIG_WRITE", format!("sync: {}", e)))?;
+    drop(f);
     fs::rename(&tmp, path).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("rename: {}", e)))?;
     Ok(old)
 }
 
 // ---------------- logging ----------------
 
-struct Logger { dir: PathBuf, file: String, max: u64, redact: Vec<String>, json: bool, quiet: bool }
+struct Logger { dir: PathBuf, file: String, max: u64, redact: Vec<String>, enabled: bool, json: bool, quiet: bool }
 impl Logger {
     fn new(c: &Config, json: bool, quiet: bool) -> Logger {
+        let mut redact = Vec::new();
+        let mut collect = |h: Option<&Host>| {
+            let pw = c.get(h, "password"); if !pw.is_empty() { redact.push(pw); }
+            let ev = c.get(h, "password_env");
+            if !ev.is_empty() { if let Ok(v) = env::var(&ev) { if !v.is_empty() { redact.push(v); } } }
+            let pf = c.get(h, "password_file");
+            if !pf.is_empty() { if let Ok(v) = fs::read_to_string(expand_home(&pf)) { let v = v.trim_end().to_string(); if !v.is_empty() { redact.push(v); } } }
+        };
+        collect(None);
+        for h in &c.hosts { collect(Some(h)); }
         Logger {
             dir: PathBuf::from(c.get(None, "log_dir")),
             file: c.get(None, "log_file"),
             max: c.num(None, "log_rotate_mb") * 1024 * 1024,
-            redact: vec![c.get(None, "password"), c.get(None, "password_env")],
-            json, quiet,
+            redact, enabled: c.flag(None, "log_redact"), json, quiet,
         }
     }
     fn log(&self, level: &str, code: &str, host: &str, msg: &str) {
         let mut m = msg.to_string();
-        if parse_bool(&self.redact.first().map(|s| s.as_str()).unwrap_or("false")) { /* no-op guard */ }
-        for s in &self.redact { if !s.is_empty() { m = m.replace(s, "[REDACTED]"); } }
+        if self.enabled { for s in &self.redact { m = m.replace(s, "[REDACTED]"); } }
         let line = if self.json {
             format!("{{\"ts\":{},\"level\":\"{}\",\"code\":\"{}\",\"host\":\"{}\",\"msg\":\"{}\"}}", now_secs(), level, code, esc(host), esc(&m))
         } else { format!("{} {} [{}] [{}] {}", now_secs(), level, code, host, m) };
@@ -1153,7 +1183,12 @@ impl Logger {
         if self.dir.as_os_str().is_empty() { return; }
         let _ = fs::create_dir_all(&self.dir);
         let p = self.dir.join(&self.file);
-        if let Ok(md) = fs::metadata(&p) { if md.len() > self.max { let _ = fs::rename(&p, p.with_extension("1")); } }
+        if let Ok(md) = fs::metadata(&p) {
+            if md.len() > self.max {
+                let rotated = p.with_extension(format!("{}.log", now_secs()));
+                let _ = fs::rename(&p, rotated);
+            }
+        }
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&p) { writeln!(f, "{}", line).ok(); }
     }
 }
@@ -1170,10 +1205,21 @@ fn read_u16(s: &mut TcpStream) -> R<u16> { Ok(u16::from_be_bytes([read_exact(s,1
 fn read_u32(s: &mut TcpStream) -> R<u32> { let b = read_exact(s,4)?; Ok(u32::from_be_bytes([b[0],b[1],b[2],b[3]])) }
 
 fn connect(host: &str, port: u16, timeout: u64) -> R<TcpStream> {
-    let addr = (host, port).to_socket_addrs().map_err(|e| AppError::new("E_PING_TIMEOUT", format!("resolve {}: {}", host, e)))?.next()
-        .ok_or_else(|| AppError::new("E_PING_TIMEOUT", format!("no address for {}", host)))?;
-    TcpStream::connect_timeout(&addr, Duration::from_secs(timeout.max(1)))
-        .map_err(|e| AppError::new("E_PING_TIMEOUT", format!("{}:{}: {}", host, port, e)).retry())
+    let addrs: Vec<_> = (host, port).to_socket_addrs()
+        .map_err(|e| AppError::new("E_PING_TIMEOUT", format!("resolve {}: {}", host, e)))?.collect();
+    if addrs.is_empty() { return Err(AppError::new("E_PING_TIMEOUT", format!("no address for {}", host))); }
+    let d = Duration::from_secs(timeout.max(1));
+    let mut last = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, d) {
+            Ok(s) => {
+                let _ = s.set_write_timeout(Some(d));
+                return Ok(s);
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(AppError::new("E_PING_TIMEOUT", format!("{}:{}: {}", host, port, last)).retry())
 }
 
 fn ping(c: &Config, h: &Host) -> R<()> {
@@ -1220,20 +1266,29 @@ fn vnc_open(c: &Config, host: &Host, auth: &str) -> R<Vnc> {
     let timeout = c.secs(Some(host), "connect_timeout").max(1);
     let mut s = connect(&addr, port, timeout)?;
     let ver = read_exact(&mut s, 12)?;
-    if !ver.starts_with(b"RFB ") { return Err(AppError::new("E_PROTO_HANDSHAKE", "not an RFB server")); }
-    s.write_all(b"RFB 003.889\n").map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("write version: {}", e)))?;
+    let vs = String::from_utf8_lossy(&ver).trim_end().to_string();
+    if !vs.starts_with("RFB 003.") || vs.len() != 11 {
+        return Err(AppError::new("E_PROTO_HANDSHAKE", format!("unsupported RFB version {}", vs)));
+    }
+    let reply = format!("{}\n", vs);
+    s.write_all(reply.as_bytes()).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("write version: {}", e)))?;
     s.flush().ok();
     let n = read_exact(&mut s, 1)?[0] as usize;
-    let types = if n == 0 { Vec::new() } else { read_exact(&mut s, n)? };
+    if n == 0 {
+        let len = read_u32(&mut s)? as usize;
+        let reason = if len < 4096 { String::from_utf8_lossy(&read_exact(&mut s, len)?).to_string() } else { String::new() };
+        return Err(AppError::new("E_AUTH_FAILED", format!("server refused security: {}", reason)));
+    }
+    let types = read_exact(&mut s, n)?;
     if auth == "ard30" {
         if !types.contains(&30) {
             return Err(AppError::new("E_AUTH_FAILED", "server does not offer ARD auth type 30").with(&addr, "use auth_type=none or a macOS host with ARD enabled"));
         }
-        s.write_all(&[30]).ok(); s.flush().ok();
+        s.write_all(&[30]).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("security type: {}", e)))?; s.flush().ok();
         ard_auth(&mut s, &c.get(Some(host), "username"), &get_password(c, host))?;
     } else if auth == "vncauth" || auth == "des" {
         if !types.contains(&2) { return Err(AppError::new("E_AUTH_FAILED", "server does not offer VNC Auth type 2").with(&addr, "supported: ard30, vncauth, none")); }
-        s.write_all(&[2]).ok(); s.flush().ok();
+        s.write_all(&[2]).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("security type: {}", e)))?; s.flush().ok();
         let ch = read_exact(&mut s, 16)?;
         let mut challenge = [0u8; 16]; challenge.copy_from_slice(&ch);
         let response = vnc_des_response(&challenge, &get_password(c, host));
@@ -1242,17 +1297,18 @@ fn vnc_open(c: &Config, host: &Host, auth: &str) -> R<Vnc> {
         if r != 0 { return Err(AppError::new("E_AUTH_FAILED", format!("VNC Auth rejected: {}", r)).with(&addr, "check password, max 8 characters")); }
     } else if auth == "none" || auth.is_empty() {
         if !types.contains(&1) { return Err(AppError::new("E_AUTH_FAILED", "server does not offer None auth").with(&addr, "set auth_type=ard30 or vncauth")); }
-        s.write_all(&[1]).ok(); s.flush().ok();
+        s.write_all(&[1]).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("security type: {}", e)))?; s.flush().ok();
         let r = read_u32(&mut s)?;
         if r != 0 { return Err(AppError::new("E_AUTH_FAILED", format!("security result {}", r))); }
     } else {
         return Err(AppError::new("E_PROTO_UNSUPPORTED", format!("VNC auth_type {}", auth)).with(&addr, "supported: ard30, vncauth, none"));
     }
-    s.write_all(&[1]).ok(); s.flush().ok();
+    s.write_all(&[1]).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("client init: {}", e)))?; s.flush().ok();
     let w = read_u16(&mut s)?; let h = read_u16(&mut s)?;
     let _pixfmt = read_exact(&mut s, 16)?;
     let nl = read_u32(&mut s)? as usize;
-    if nl < 16 * 1024 * 1024 { let _ = read_exact(&mut s, nl)?; }
+    if nl > 1024 * 1024 { return Err(AppError::new("E_PROTO_HANDSHAKE", "desktop name too large")); }
+    let _ = read_exact(&mut s, nl)?;
     Ok(Vnc { s, w, h })
 }
 
@@ -1264,7 +1320,7 @@ fn ard_auth(s: &mut TcpStream, user: &str, pass: &str) -> R<()> {
     let p = Big::from_be(&pbytes);
     let spub = Big::from_be(&spbytes);
     let mut rng = Rng::new();
-    let priv_key = (rng.next_u64() | 1) & 0x7fff_ffff_ffff_ffff;
+    let priv_key = (secure_random_u64() | 1) & 0x7fff_ffff_ffff_ffff;
     let cpub = Big::from_u64(g).pow_mod(priv_key, &p);
     let shared = spub.pow_mod(priv_key, &p);
     let key = md5(&shared.to_be(kl));
@@ -1292,11 +1348,11 @@ fn ard_auth(s: &mut TcpStream, user: &str, pass: &str) -> R<()> {
 }
 
 fn vnc_set_format(v: &mut Vnc) -> R<()> {
-    let pf = [24u8,24, 0,1, 0,255, 0,255, 0,255, 16,8,0, 0,0,0];
+    let pf = [24u8,24, 1,1, 0,255, 0,255, 0,255, 16,8,0, 0,0,0];
     let mut msg = vec![0u8,0,0,0]; msg.extend_from_slice(&pf);
-    v.s.write_all(&msg).ok();
+    v.s.write_all(&msg).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("pixel format: {}", e)))?;
     let enc = [2u8,0,0,0, 0,1, 0,0,0,0];
-    v.s.write_all(&enc).ok(); v.s.flush().ok();
+    v.s.write_all(&enc).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("encodings: {}", e)))?; v.s.flush().ok();
     Ok(())
 }
 
@@ -1305,35 +1361,124 @@ fn vnc_frame_request(v: &mut Vnc, inc: u8) -> R<()> {
     let mut m = vec![3u8, inc];
     m.extend_from_slice(&x.to_be_bytes()); m.extend_from_slice(&y.to_be_bytes());
     m.extend_from_slice(&v.w.to_be_bytes()); m.extend_from_slice(&v.h.to_be_bytes());
-    v.s.write_all(&m).ok(); v.s.flush().ok(); Ok(())
+    v.s.write_all(&m).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("frame request: {}", e)))?; v.s.flush().ok(); Ok(())
 }
 
-fn vnc_read_frame(v: &mut Vnc) -> R<Vec<u8>> {
-    let h = read_exact(&mut v.s, 4)?;
-    if h[0] != 0 { return Err(AppError::new("E_PROTO_HANDSHAKE", "unexpected VNC message")); }
-    let n = u16::from_be_bytes([h[2], h[3]]) as usize;
-    let mut fb = vec![0u8; v.w as usize * v.h as usize * 3];
-    for _ in 0..n {
-        let r = read_exact(&mut v.s, 12)?;
-        let x = u16::from_be_bytes([r[0],r[1]]) as usize;
-        let y = u16::from_be_bytes([r[2],r[3]]) as usize;
-        let rw = u16::from_be_bytes([r[4],r[5]]) as usize;
-        let rh = u16::from_be_bytes([r[6],r[7]]) as usize;
-        let enc = u32::from_be_bytes([r[8],r[9],r[10],r[11]]);
-        let data = read_exact(&mut v.s, rw*rh*3)?;
-        if enc == 0 {
-            for row in 0..rh {
-                let dy = y+row; if dy >= v.h as usize { break; }
-                for col in 0..rw {
-                    let dx = x+col; if dx >= v.w as usize { break; }
-                    let src = (row*rw+col)*3;
-                    let dst = (dy*v.w as usize+dx)*3;
-                    fb[dst..dst+3].copy_from_slice(&data[src..src+3]);
+struct VncSession {
+    v: Vnc,
+    fb: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+impl VncSession {
+    fn new(c: &Config, h: &Host) -> R<VncSession> {
+        let mut v = vnc_open(c, h, &c.get(Some(h), "auth_type"))?;
+        if v.w == 0 || v.h == 0 || v.w > 8192 || v.h > 8192 {
+            return Err(AppError::new("E_PROTO_HANDSHAKE", format!("implausible framebuffer {}x{}", v.w, v.h)));
+        }
+        vnc_set_format(&mut v)?;
+        let size = v.w as usize * v.h as usize * 3;
+        let mut s = VncSession { v, fb: vec![0u8; size], pending: Vec::new() };
+        s.v.s.set_read_timeout(Some(Duration::from_millis(20))).ok();
+        s.request(0)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !s.parse()? {
+            s.fill(deadline)?;
+            if Instant::now() >= deadline { return Err(AppError::new("E_PROTO_HANDSHAKE", "timeout waiting for first framebuffer").retry()); }
+        }
+        Ok(s)
+    }
+
+    fn request(&mut self, inc: u8) -> R<()> { vnc_frame_request(&mut self.v, inc) }
+
+    fn fill(&mut self, deadline: Instant) -> R<()> {
+        let mut tmp = [0u8; 65536];
+        let mut got = false;
+        loop {
+            match self.v.s.read(&mut tmp) {
+                Ok(0) => return Err(AppError::new("E_PROTO_HANDSHAKE", "vnc connection closed").retry()),
+                Ok(n) => { self.pending.extend_from_slice(&tmp[..n]); got = true; }
+                Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => {
+                    if got || Instant::now() >= deadline { break; }
                 }
+                Err(e) => return Err(AppError::new("E_PROTO_HANDSHAKE", format!("vnc read: {}", e)).retry()),
+            }
+        }
+        Ok(())
+    }
+
+    fn parse(&mut self) -> R<bool> {
+        let mut applied = false;
+        loop {
+            if self.pending.len() < 4 { return Ok(applied); }
+            match self.pending[0] {
+                0 => {
+                    let nr = u16::from_be_bytes([self.pending[2], self.pending[3]]) as usize;
+                    if nr > 4096 { return Err(AppError::new("E_PROTO_HANDSHAKE", "too many framebuffer rectangles")); }
+                    let mut pos = 4usize;
+                    let mut rects: Vec<(usize, usize, usize, usize, Vec<u8>)> = Vec::new();
+                    let mut complete = true;
+                    for _ in 0..nr {
+                        if self.pending.len() < pos + 12 { complete = false; break; }
+                        let x = u16::from_be_bytes([self.pending[pos], self.pending[pos+1]]) as usize;
+                        let y = u16::from_be_bytes([self.pending[pos+2], self.pending[pos+3]]) as usize;
+                        let rw = u16::from_be_bytes([self.pending[pos+4], self.pending[pos+5]]) as usize;
+                        let rh = u16::from_be_bytes([self.pending[pos+6], self.pending[pos+7]]) as usize;
+                        let enc = u32::from_be_bytes([self.pending[pos+8], self.pending[pos+9], self.pending[pos+10], self.pending[pos+11]]);
+                        if enc >= 0xffff_0000 { pos += 12; continue; }
+                        if enc != 0 { return Err(AppError::new("E_PROTO_HANDSHAKE", format!("unexpected framebuffer encoding {}", enc))); }
+                        let sz = rw * rh * 3;
+                        if rw > 8192 || rh > 8192 || sz > 64 * 1024 * 1024 { return Err(AppError::new("E_PROTO_HANDSHAKE", "rectangle too large")); }
+                        if self.pending.len() < pos + 12 + sz { complete = false; break; }
+                        let data = self.pending[pos+12..pos+12+sz].to_vec();
+                        rects.push((x, y, rw, rh, data));
+                        pos += 12 + sz;
+                    }
+                    if !complete { return Ok(applied); }
+                    for (x, y, rw, rh, data) in rects {
+                        for row in 0..rh {
+                            let dy = y + row;
+                            if dy >= self.v.h as usize { break; }
+                            for col in 0..rw {
+                                let dx = x + col;
+                                if dx >= self.v.w as usize { break; }
+                                let src = (row * rw + col) * 3;
+                                let dst = (dy * self.v.w as usize + dx) * 3;
+                                self.fb[dst..dst+3].copy_from_slice(&data[src..src+3]);
+                            }
+                        }
+                    }
+                    self.pending.drain(..pos);
+                    applied = true;
+                }
+                1 => {
+                    if self.pending.len() < 6 { return Ok(applied); }
+                    let n = u16::from_be_bytes([self.pending[4], self.pending[5]]) as usize;
+                    if self.pending.len() < 6 + n * 3 { return Ok(applied); }
+                    self.pending.drain(..6 + n * 3);
+                }
+                2 => { self.pending.drain(..1); }
+                3 => {
+                    if self.pending.len() < 7 { return Ok(applied); }
+                    let n = u32::from_be_bytes([self.pending[3], self.pending[4], self.pending[5], self.pending[6]]) as usize;
+                    if self.pending.len() < 7 + n { return Ok(applied); }
+                    self.pending.drain(..7+n);
+                }
+                t => return Err(AppError::new("E_PROTO_HANDSHAKE", format!("unexpected VNC message {}", t))),
             }
         }
     }
-    Ok(fb)
+
+    fn pump(&mut self, wait: Duration) -> R<()> {
+        self.request(1)?;
+        let deadline = Instant::now() + wait;
+        self.fill(deadline)?;
+        self.parse()?;
+        Ok(())
+    }
+
+    fn frame(&self) -> &[u8] { &self.fb }
+    fn size(&self) -> (u16, u16) { (self.v.w, self.v.h) }
 }
 
 // ---------------- adapters ----------------
@@ -1600,7 +1745,7 @@ fn capture_local(c: &Config, h: &Host, progress: bool) -> R<()> {
     let fps = c.num(Some(h), "capture_fps").max(1).min(120);
     let encoder = probe_encoder(c);
     let stamp = now_secs();
-    let out = dir.join(format!("local_{}_{}.mp4", h.name, stamp));
+    let out = dir.join(format!("local_{}_{}.mp4", safe_name(&h.name), stamp));
     let mut ff = Command::new(c.get(None, "ffmpeg_path"));
     ff.arg("-y").arg("-loglevel").arg("error");
     let want_fmt = c.get(Some(h), "local_capture_format");
@@ -1618,16 +1763,16 @@ fn capture_local(c: &Config, h: &Host, progress: bool) -> R<()> {
     let secs = c.secs(Some(h), "capture_max_seconds");
     if secs > 0 { ff.arg("-t").arg(secs.to_string()); }
     ff.arg("-fs").arg(max_bytes.to_string()).arg(&out);
-    let mut child = ff.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+    let mut child = ff.stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         .map_err(|e| AppError::new("E_FFMPEG", format!("spawn ffmpeg: {}", e)))?;
-    let check = Duration::from_secs(c.secs(Some(h), "capture_check_every_mb").max(1) * 10);
-    let mut last = Instant::now();
+    let step = c.num(Some(h), "capture_check_every_mb").max(1) * 1024 * 1024;
+    let last = Instant::now(); let mut last_size = 0u64;
     loop {
         if secs > 0 && last.elapsed() >= Duration::from_secs(secs) { break; }
         thread::sleep(Duration::from_millis(500));
-        if last.elapsed() >= check {
-            last = Instant::now();
-            let sz = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        let sz = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        if sz >= last_size + step || free_space(&dir).unwrap_or(0) < 64 * 1024 * 1024 {
+            last_size = sz;
             if sz >= max_bytes || free_space(&dir).unwrap_or(0) < 64 * 1024 * 1024 { if progress { println!("capture stop: disk limit"); } break; }
         }
         if child.try_wait().ok().flatten().is_some() { break; }
@@ -1648,23 +1793,22 @@ fn capture(c: &Config, h: &Host, progress: bool) -> R<()> {
     let configured = c.num(Some(h), "capture_max_mb") * 1024 * 1024;
     let max_bytes = if configured > 0 { configured.min(free.saturating_mul(pct.max(1)).min(free * 100) / 100) } else { free * pct.max(1) / 100 };
     if max_bytes < 1024 * 1024 { return Err(AppError::new("E_CAPTURE_DISK_LOW", "less than 1 MiB allowed for recording")); }
-    let auth = c.get(Some(h), "auth_type");
-    let mut v = vnc_open(c, h, &auth)?;
-    vnc_set_format(&mut v)?;
+    let mut sess = VncSession::new(c, h)?;
+    let (cw, ch) = sess.size();
     let stamp = now_secs();
-    let name = format!("{}_{}_{}.mp4", h.name, stamp, v.w);
+    let name = format!("{}_{}_{}.mp4", safe_name(&h.name), stamp, cw);
     let out = dir.join(name);
     let encoder = probe_encoder(c);
-    let fps = c.num(Some(h), "capture_fps").max(1).min(120);
+    let fps = c.num(Some(h), "capture_fps").max(24).min(60);
     let mut ff = Command::new(c.get(None, "ffmpeg_path"));
     ff.arg("-y").arg("-loglevel").arg("error").arg("-f").arg("rawvideo").arg("-pix_fmt").arg("rgb24")
-        .arg("-s").arg(format!("{}x{}", v.w, v.h)).arg("-r").arg(fps.to_string()).arg("-i").arg("-")
+        .arg("-s").arg(format!("{}x{}", cw, ch)).arg("-r").arg(fps.to_string()).arg("-i").arg("-")
         .arg("-c:v").arg(&encoder);
     if encoder == "libx264" { ff.arg("-preset").arg("ultrafast"); }
     if encoder == "mpeg4" { ff.arg("-q:v").arg("5"); }
     if c.get(Some(h), "capture_screenshot") == "true" { ff.arg("-frames:v").arg("1"); }
     ff.arg("-fs").arg(max_bytes.to_string()).arg(&out);
-    let mut child = ff.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+    let mut child = ff.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         .map_err(|e| AppError::new("E_FFMPEG", format!("spawn ffmpeg: {}", e)))?;
     let mut stdin = child.stdin.take().ok_or_else(|| AppError::new("E_FFMPEG", "no stdin"))?;
     let start = Instant::now();
@@ -1673,16 +1817,14 @@ fn capture(c: &Config, h: &Host, progress: bool) -> R<()> {
     let check_mb = c.num(Some(h), "capture_check_every_mb").max(1);
     let mut written = 0u64; let mut next_check = check_mb * 1024 * 1024;
     let mut last_hash = 0u64; let mut same_since = Instant::now();
-    v.s.set_read_timeout(Some(Duration::from_millis(50))).ok();
     let frame_delay = Duration::from_nanos(1_000_000_000 / fps);
     loop {
         let t = Instant::now();
-        vnc_frame_request(&mut v, 0)?;
-        let fb = vnc_read_frame(&mut v)?;
-        let hh = fnv(&fb);
+        sess.pump(frame_delay.min(Duration::from_millis(5)))?;
+        let hh = fnv(sess.frame());
         if hh != last_hash { last_hash = hh; same_since = Instant::now(); }
-        if stdin.write_all(&fb).is_err() { break; }
-        written += fb.len() as u64;
+        if stdin.write_all(sess.frame()).is_err() { return Err(AppError::new("E_FFMPEG", "ffmpeg stopped accepting frames").retry()); }
+        written += sess.frame().len() as u64;
         if written >= next_check {
             let sz = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
             let free_now = free_space(&dir).unwrap_or(0);
@@ -1696,6 +1838,7 @@ fn capture(c: &Config, h: &Host, progress: bool) -> R<()> {
     }
     drop(stdin);
     let _ = child.wait();
+    if fs::metadata(&out).is_err() { return Err(AppError::new("E_FFMPEG", "ffmpeg produced no file").retry()); }
     retention(&dir, c.secs(Some(h), "capture_retention_days"))?;
     if progress { println!("capture saved {}", out.display()); }
     Ok(())
@@ -1809,7 +1952,7 @@ fn elapsed_in_period(now: u64, period: u64) -> u64 {
 fn write_state(c: &Config, h: &Host, err: Option<&AppError>) {
     let dir = PathBuf::from(c.get(None, "state_dir"));
     let _ = fs::create_dir_all(&dir);
-    let p = dir.join(format!("{}.state", h.name));
+    let p = dir.join(format!("{}.state", safe_name(&h.name)));
     let status = match err { Some(e) => format!("ERROR {}", e.code), None => "OK".into() };
     let line = format!("{} {} {}\n", now_secs(), status, err.map(|e| esc(&e.msg)).unwrap_or_default());
     let _ = fs::write(p, line);
@@ -1837,14 +1980,19 @@ fn error_catalog() {
 fn repair(c: &Config, hname: &str) -> R<()> {
     if !c.flag(None, "auto_repair") { return Err(AppError::new("E_CONFIG_PARSE", "auto_repair=false; refusing to change files")); }
     let path = &c.path;
+    let _lock = ConfigLock::acquire(path, c.secs(None, "config_lock_seconds"))?;
+    let current = fs::read_to_string(path).unwrap_or_default();
+    if parse_config(&current).is_ok() { return Err(AppError::new("E_CONFIG_PARSE", "config is valid; nothing to repair")); }
     let bak = path.with_extension("bak");
-    if bak.exists() {
-        fs::copy(&bak, path).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("restore: {}", e)))?;
-        println!("restored config from {}", bak.display());
+    let source = if bak.exists() {
+        let text = fs::read_to_string(&bak).unwrap_or_default();
+        if parse_config(&text).is_ok() { fs::copy(&bak, path).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("restore: {}", e)))?; bak.clone() }
+        else { return Err(AppError::new("E_CONFIG_PARSE", "backup is also invalid")); }
     } else {
         fs::write(path, TEMPLATE).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("template: {}", e)))?;
-        println!("recreated config from template for {}", hname);
-    }
+        path.to_path_buf()
+    };
+    println!("repaired config from {} for {}", source.display(), safe_name(hname));
     Ok(())
 }
 
@@ -1866,7 +2014,7 @@ pre{background:#020617;padding:10px;border:1px solid #334155;border-radius:8px;m
 .row{margin:8px 0} .ok{color:#86efac} .bad{color:#fca5a5}
 a{color:#7dd3fc} video{border:1px solid #475569;border-radius:8px;background:#000}
 </style></head><body>
-<h1>autoremotelogin v2.1 - remote session manager</h1>
+<h1>autoremotelogin v2.2 - remote session manager</h1>
 <div id="status"></div>
 <h2>Hosts</h2><table id="hosts"><tr><th>host</th><th>protocol</th><th>address</th><th>actions</th></tr></table>
 <h2>Live screen and remote control</h2>
@@ -1909,8 +2057,8 @@ async function load(){
 }
 async function act(op,host){let r=await api(op,{host:host});alert(r);load();}
 function screenHost(){return document.getElementById('screenhost').value;}
-function refreshScreen(){let i=document.getElementById('screen');i.src='/shot?host='+encodeURIComponent(screenHost())+'&t='+Date.now();}
-setInterval(refreshScreen,1000);
+function refreshScreen(){let i=document.getElementById('screen');i.src='/stream?host='+encodeURIComponent(screenHost());}
+document.getElementById('screenhost').addEventListener('change',refreshScreen);
 async function takeShot(){alert(await api('screenshot',{host:screenHost()}));listFiles();}
 async function clickScreen(e){let i=document.getElementById('screen');
  let x=Math.round(e.offsetX*i.naturalWidth/i.clientWidth),y=Math.round(e.offsetY*i.naturalHeight/i.clientHeight);
@@ -1927,18 +2075,20 @@ load();
 </script></body></html>"#;
 
 struct WebState {
-    cfg: Mutex<Config>,
+    cfg: Arc<Mutex<Config>>,
     errors: Arc<Mutex<Vec<String>>>,
     start: Instant,
-    sessions: Mutex<HashMap<String, Arc<Mutex<Vnc>>>>,
+    sessions: Mutex<HashMap<String, Arc<Mutex<VncSession>>>>,
 }
 
 fn url_dec(s: &str) -> String {
     let b = s.as_bytes(); let mut out = Vec::new(); let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            let h = |c: u8| -> u8 { if c.is_ascii_digit() { c - b'0' } else { (c | 0x20) - b'a' + 10 } };
-            out.push(h(b[i+1]) * 16 + h(b[i+2])); i += 3;
+            let h = (b[i+1] as char).to_digit(16);
+            let l = (b[i+2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (h, l) { out.push((hi * 16 + lo) as u8); i += 3; }
+            else { out.push(b'%'); i += 1; }
         } else { out.push(if b[i] == b'+' { b' ' } else { b[i] }); i += 1; }
     }
     String::from_utf8_lossy(&out).to_string()
@@ -1955,23 +2105,19 @@ fn parse_query(q: &str) -> HashMap<String, String> {
 fn qget(q: &HashMap<String, String>, k: &str) -> String { q.get(k).cloned().unwrap_or_default() }
 
 fn http_reply(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
-    let h = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", status, ctype, body.len());
+    let h = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", status, ctype, body.len());
     let _ = s.write_all(h.as_bytes()); let _ = s.write_all(body);
 }
 
 fn jarr(items: Vec<String>) -> String { format!("[{}]", items.join(",")) }
 
-fn web_session(state: &WebState, name: &str) -> R<Arc<Mutex<Vnc>>> {
+fn web_session(state: &WebState, name: &str) -> R<Arc<Mutex<VncSession>>> {
     let existing = { state.sessions.lock().unwrap().get(name).cloned() };
     if let Some(v) = existing { return Ok(v); }
     let c = state.cfg.lock().unwrap().clone();
     let h = c.host(name).ok_or_else(|| AppError::new("E_CONFIG_PARSE", format!("unknown host {}", name)))?.clone();
-    let auth = c.get(Some(&h), "auth_type");
-    let mut v = vnc_open(&c, &h, &auth)?;
-    vnc_set_format(&mut v)?;
-    vnc_frame_request(&mut v, 0)?;
-    let _ = vnc_read_frame(&mut v)?;
-    let v = Arc::new(Mutex::new(v));
+    let sess = VncSession::new(&c, &h)?;
+    let v = Arc::new(Mutex::new(sess));
     state.sessions.lock().unwrap().insert(name.to_string(), v.clone());
     Ok(v)
 }
@@ -1991,19 +2137,78 @@ fn jpeg_from_fb(w: u16, h: u16, fb: &[u8], ffmpeg: &str) -> R<Vec<u8>> {
     Ok(out)
 }
 
-fn vnc_pointer(v: &mut Vnc, x: u16, y: u16, button: u8) {
-    let mut m = vec![5u8, button]; m.extend_from_slice(&x.to_be_bytes()); m.extend_from_slice(&y.to_be_bytes());
-    let _ = v.s.write_all(&m);
+fn mjpeg_reader<R: Read + Send + 'static>(mut r: R, tx: mpsc::Sender<Vec<u8>>) {
+    let mut buf = Vec::new(); let mut tmp = [0u8; 16384];
+    loop {
+        let n = match r.read(&mut tmp) { Ok(0) => break, Ok(n) => n, Err(_) => break };
+        buf.extend_from_slice(&tmp[..n]);
+        loop {
+            let soi = match buf.windows(2).position(|w| w == [0xff, 0xd8]) { Some(x) => x, None => break };
+            if soi > 0 { buf.drain(..soi); }
+            let eoi = match buf.windows(2).position(|w| w == [0xff, 0xd9]) { Some(x) => x + 2, None => break };
+            let frame = buf[..eoi].to_vec();
+            if tx.send(frame).is_err() { return; }
+            buf.drain(..eoi);
+        }
+        if buf.len() > 4 * 1024 * 1024 { buf.clear(); }
+    }
 }
 
-fn vnc_key(v: &mut Vnc, keysym: u32, down: u8) {
+fn web_stream(s: &mut TcpStream, state: &Arc<WebState>, name: &str, c: &Config) -> R<()> {
+    let sess = web_session(state, name)?;
+    let (w, h) = { let g = sess.lock().unwrap(); g.size() };
+    let fps = c.num(None, "web_fps").max(24).min(60);
+    let dim = format!("{}x{}", w, h);
+    let mut child = Command::new(c.get(None, "ffmpeg_path"))
+        .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &dim,
+               "-r", &fps.to_string(), "-i", "-", "-c:v", "mjpeg", "-q:v", "5", "-f", "mjpeg", "-"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        .map_err(|e| AppError::new("E_FFMPEG", format!("spawn ffmpeg: {}", e)))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| AppError::new("E_FFMPEG", "no stdin"))?;
+    let stdout = child.stdout.take().ok_or_else(|| AppError::new("E_FFMPEG", "no stdout"))?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || mjpeg_reader(stdout, tx));
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+    s.write_all(header.as_bytes()).map_err(|e| AppError::new("E_WEB_BIND", format!("write header: {}", e)))?;
+    let frame_delay = Duration::from_nanos(1_000_000_000 / fps);
+    let result = loop {
+        let t = Instant::now();
+        {
+            let mut g = sess.lock().unwrap();
+            if g.pump(frame_delay.min(Duration::from_millis(5))).is_err() { break Err(AppError::new("E_PROTO_HANDSHAKE", "vnc stream failed")); }
+            if stdin.write_all(g.frame()).is_err() { break Ok(()); }
+        }
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(jpg) => {
+                let part = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpg.len());
+                if s.write_all(part.as_bytes()).is_err() || s.write_all(&jpg).is_err() { break Ok(()); }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break Err(AppError::new("E_FFMPEG", "mjpeg reader stopped")),
+        }
+        let left = frame_delay.checked_sub(t.elapsed()).unwrap_or_default();
+        if !left.is_zero() { thread::sleep(left); }
+    };
+    drop(stdin);
+    let _ = child.kill(); let _ = child.wait();
+    state.sessions.lock().unwrap().remove(name);
+    result
+}
+
+fn vnc_pointer(v: &mut Vnc, x: u16, y: u16, button: u8) -> R<()> {
+    let mut m = vec![5u8, button]; m.extend_from_slice(&x.to_be_bytes()); m.extend_from_slice(&y.to_be_bytes());
+    v.s.write_all(&m).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("pointer: {}", e)).retry())
+}
+
+fn vnc_key(v: &mut Vnc, keysym: u32, down: u8) -> R<()> {
     let mut m = vec![4u8, down, 0, 0]; m.extend_from_slice(&keysym.to_be_bytes());
-    let _ = v.s.write_all(&m);
+    v.s.write_all(&m).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("key: {}", e)).retry())
 }
 
 fn safe_file(c: &Config, raw: &str) -> Option<PathBuf> {
     let p = PathBuf::from(raw).canonicalize().ok()?;
-    let roots = [c.get(None, "capture_path"), c.get(None, "log_dir"), c.get(None, "state_dir")];
+    let mut roots = vec![c.get(None, "capture_path"), c.get(None, "log_dir"), c.get(None, "state_dir")];
+    for h in &c.hosts { roots.push(c.get(Some(h), "capture_path")); }
     for r in roots {
         if let Ok(base) = PathBuf::from(expand_home(&r)).canonicalize() { if p.starts_with(&base) { return Some(p); } }
     }
@@ -2051,14 +2256,22 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
     if path == "/shot" {
         let name = qget(&q, "host");
         match web_session(&state, &name).and_then(|v| {
-            let v = v.lock().unwrap();
-            let mut v = v;
-            vnc_frame_request(&mut v, 0)?;
-            let fb = vnc_read_frame(&mut v)?;
-            jpeg_from_fb(v.w, v.h, &fb, &c.get(None, "ffmpeg_path"))
+            let mut sess = v.lock().unwrap();
+            sess.pump(Duration::from_millis(20))?;
+            let (w, h) = sess.size();
+            jpeg_from_fb(w, h, sess.frame(), &c.get(None, "ffmpeg_path"))
         }) {
             Ok(jpg) => http_reply(&mut s, "200 OK", "image/jpeg", &jpg),
             Err(e) => http_reply(&mut s, "500 Internal Server Error", "text/plain", e.msg.as_bytes()),
+        }
+        return;
+    }
+
+    if path == "/stream" {
+        let name = qget(&q, "host");
+        if let Err(e) = web_stream(&mut s, &state, &name, &c) {
+            let body = format!("stream error: {}", e.msg);
+            http_reply(&mut s, "500 Internal Server Error", "text/plain", body.as_bytes());
         }
         return;
     }
@@ -2164,7 +2377,7 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
                 let y = qget(&q, "y").parse::<u16>().unwrap_or(0);
                 let b = qget(&q, "button").parse::<u8>().unwrap_or(1);
                 match web_session(&state, &name) {
-                    Ok(v) => { let mut g = v.lock().unwrap(); vnc_pointer(&mut g, x, y, b); vnc_pointer(&mut g, x, y, 0); "{\"status\":\"click sent\"}".into() }
+                    Ok(v) => { let mut g = v.lock().unwrap(); match vnc_pointer(&mut g.v, x, y, b).and_then(|_| vnc_pointer(&mut g.v, x, y, 0)) { Ok(_) => "{\"status\":\"click sent\"}".into(), Err(e) => e.json() } }
                     Err(e) => e.json(),
                 }
             }
@@ -2176,7 +2389,7 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
                     else { u32::from_str_radix(&ks, 16).ok().into_iter().collect() };
                 if ks == "ff0d" || text.contains('\n') { syms.push(0xff0d); }
                 match web_session(&state, &name) {
-                    Ok(v) => { let mut g = v.lock().unwrap(); for k in syms { vnc_key(&mut g, k, 1); vnc_key(&mut g, k, 0); } "{\"status\":\"keys sent\"}".into() }
+                    Ok(v) => { let mut g = v.lock().unwrap(); let mut r = Ok(()); for k in syms { r = vnc_key(&mut g.v, k, 1).and_then(|_| vnc_key(&mut g.v, k, 0)); if r.is_err() { break; } } match r { Ok(_) => "{\"status\":\"keys sent\"}".into(), Err(e) => e.json() } }
                     Err(e) => e.json(),
                 }
             }
@@ -2196,28 +2409,22 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
             }
             _ => "{\"error\":\"unknown api\"}".into(),
         };
-        http_reply(&mut s, "200 OK", "application/json", body.as_bytes());
+        let status = if body.contains("\"error_code\"") { "500 Internal Server Error" } else { "200 OK" };
+        http_reply(&mut s, status, "application/json", body.as_bytes());
         return;
     }
     http_reply(&mut s, "404 Not Found", "text/plain", b"not found");
 }
 
 fn web_save_shot(c: &Config, h: &Host) -> R<()> {
-    let c2 = c.clone(); let h2 = h.clone();
-    let v = web_session_raw(&c2, &h2)?;
-    let mut v = v;
-    vnc_frame_request(&mut v, 0)?;
-    let fb = vnc_read_frame(&mut v)?;
-    let jpg = jpeg_from_fb(v.w, v.h, &fb, &c.get(None, "ffmpeg_path"))?;
+    let mut sess = VncSession::new(c, h)?;
+    sess.pump(Duration::from_millis(20))?;
+    let (w, hgt) = sess.size();
+    let jpg = jpeg_from_fb(w, hgt, sess.frame(), &c.get(None, "ffmpeg_path"))?;
     let dir = PathBuf::from(c.get(Some(h), "capture_path")); fs::create_dir_all(&dir).ok();
-    let p = dir.join(format!("screenshot_{}_{}.jpg", h.name, now_secs()));
+    let p = dir.join(format!("screenshot_{}_{}.jpg", safe_name(&h.name), now_secs()));
     fs::write(&p, &jpg).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?;
     Ok(())
-}
-
-fn web_session_raw(c: &Config, h: &Host) -> R<Vnc> {
-    let mut v = vnc_open(c, h, &c.get(Some(h), "auth_type"))?;
-    vnc_set_format(&mut v)?; Ok(v)
 }
 
 fn errors_json() -> Vec<String> {
@@ -2226,11 +2433,11 @@ fn errors_json() -> Vec<String> {
      "E_FFMPEG","E_WEB_BIND","E_HOST_DISABLED","E_QUARANTINED"].iter().map(|s| s.to_string()).collect()
 }
 
-fn web_start(c: &Config, errors: Arc<Mutex<Vec<String>>>, start: Instant) -> R<()> {
+fn web_start(c: &Config, shared: Arc<Mutex<Config>>, errors: Arc<Mutex<Vec<String>>>, start: Instant) -> R<()> {
     let bind = c.get(None, "web_bind"); let port = c.num(None, "web_port") as u16;
     let listener = TcpListener::bind((bind.as_str(), port))
         .map_err(|e| AppError::new("E_WEB_BIND", format!("{}:{}: {}", bind, port, e)))?;
-    let state = Arc::new(WebState { cfg: Mutex::new(c.clone()), errors, start, sessions: Mutex::new(HashMap::new()) });
+    let state = Arc::new(WebState { cfg: shared, errors, start, sessions: Mutex::new(HashMap::new()) });
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let st = state.clone();
@@ -2247,9 +2454,10 @@ struct HostState { last_up: Option<Instant>, pending: Option<Instant>, fails: u6
 fn service_run(c: &Config, logger: &Logger, progress: bool) -> R<()> {
     let mut cfg = c.clone();
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
     let start = Instant::now();
     if cfg.flag(None, "web_enabled") {
-        web_start(&cfg, errors.clone(), start)?;
+        web_start(&cfg, shared_cfg.clone(), errors.clone(), start)?;
     }
     let mut states: BTreeMap<String, HostState> = BTreeMap::new();
     for h in &cfg.hosts { states.insert(h.name.clone(), HostState { last_up: None, pending: None, fails: 0, quarantined: false }); }
@@ -2265,6 +2473,7 @@ fn service_run(c: &Config, logger: &Logger, progress: bool) -> R<()> {
                 match load_config(&cfg.path) {
                     Ok(n) => {
                         cfg = n; mtime = m;
+                        *shared_cfg.lock().unwrap() = cfg.clone();
                         for h in &cfg.hosts { states.entry(h.name.clone()).or_insert(HostState { last_up: None, pending: None, fails: 0, quarantined: false }); }
                         logger.log("info", "E_CONFIG_PARSE", "", "config reloaded");
                     }
@@ -2328,7 +2537,10 @@ fn service_run(c: &Config, logger: &Logger, progress: bool) -> R<()> {
                     write_state(&cfg, &h, None);
                     states.entry(h.name.clone()).and_modify(|s| { s.fails = 0; });
                     if cfg.flag(Some(&h), "capture_enabled") && cfg.flag(None, "enable_capture") {
-                        if let Err(e) = capture(&cfg, &h, progress) { logger.log("error", e.code, &h.name, &e.msg); }
+                        let cap_cfg = cfg.clone(); let cap_host = h.clone(); let cap_log = Logger::new(&cfg, false, true);
+                        thread::spawn(move || {
+                            if let Err(e) = capture(&cap_cfg, &cap_host, progress) { cap_log.log("error", e.code, &cap_host.name, &e.msg); }
+                        });
                     }
                 }
             }
