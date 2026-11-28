@@ -91,6 +91,16 @@ open: `web_auth=true` requires an access token.
 - `web_language` sets the default language (`en`, `ru`, `de`, `es`, `fr`,
   `zh`); visitors can switch it in the header at any time.
 
+## Screenshots
+
+Captured from a mock VNC host with example data.
+
+![Dashboard with live VNC stream](docs/screenshots/web-dashboard.png)
+
+![Dashboard in Russian](docs/screenshots/web-dashboard-ru.png)
+
+![Config editor and logs](docs/screenshots/web-config-editor.png)
+
 ## Web UI endpoints
 
 | Endpoint | Purpose |

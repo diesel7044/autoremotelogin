@@ -94,6 +94,16 @@ Escucha en todas las interfaces: `http://HOST:47891/`. **No** está abierta:
 - `web_language` define el idioma por defecto (`en`, `ru`, `de`, `es`, `fr`,
   `zh`); se puede cambiar en la cabecera.
 
+## Capturas
+
+Hechas con un host VNC simulado y datos de ejemplo.
+
+![Panel con flujo VNC en vivo](docs/screenshots/web-dashboard.png)
+
+![Panel en ruso](docs/screenshots/web-dashboard-ru.png)
+
+![Editor de configuración y registros](docs/screenshots/web-config-editor.png)
+
 ## Endpoints
 
 | Endpoint | Uso |

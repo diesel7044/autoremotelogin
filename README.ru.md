@@ -91,6 +91,16 @@ autoremotelogin --config autoremotelogin.conf.txt service start
 - `web_language` задаёт язык по умолчанию (`en`, `ru`, `de`, `es`, `fr`, `zh`);
   переключатель находится в шапке интерфейса.
 
+## Скриншоты
+
+Снято на mock VNC-хосте с демонстрационными данными.
+
+![Панель с живым VNC-потоком](docs/screenshots/web-dashboard.png)
+
+![Панель на русском](docs/screenshots/web-dashboard-ru.png)
+
+![Редактор конфига и логи](docs/screenshots/web-config-editor.png)
+
 ## Эндпоинты веб-интерфейса
 
 | Эндпоинт | Назначение |

@@ -96,6 +96,16 @@ ouverte : `web_auth=true` exige un jeton d'accès.
 - `web_language` définit la langue par défaut (`en`, `ru`, `de`, `es`, `fr`,
   `zh`) ; le sélecteur se trouve dans l'en-tête.
 
+## Captures d'écran
+
+Prises sur un hôte VNC simulé avec des données d'exemple.
+
+![Tableau de bord avec flux VNC en direct](docs/screenshots/web-dashboard.png)
+
+![Tableau de bord en russe](docs/screenshots/web-dashboard-ru.png)
+
+![Éditeur de configuration et journaux](docs/screenshots/web-config-editor.png)
+
 ## Points d'accès
 
 | Point d'accès | Rôle |

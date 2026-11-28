@@ -71,6 +71,16 @@ autoremotelogin --config autoremotelogin.conf.txt service start
 - 若要暴露到可信网络之外，请在前方部署 TLS 反向代理。绑定到 `0.0.0.0` 时不要关闭 `web_auth`。
 - `web_language` 设置默认语言（`en`、`ru`、`de`、`es`、`fr`、`zh`）；访问者可随时在页头切换。
 
+## 截图
+
+使用模拟 VNC 主机和示例数据拍摄。
+
+![带实时 VNC 画面的仪表盘](docs/screenshots/web-dashboard.png)
+
+![俄语界面仪表盘](docs/screenshots/web-dashboard-ru.png)
+
+![配置编辑器与日志](docs/screenshots/web-config-editor.png)
+
 ## Web 端点
 
 | 端点 | 用途 |

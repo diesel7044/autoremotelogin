@@ -97,6 +97,16 @@ Zugriffstoken.
 - `web_language` legt die Standardsprache fest (`en`, `ru`, `de`, `es`, `fr`,
   `zh`); umgeschaltet wird in der Kopfzeile.
 
+## Bildschirmfotos
+
+Aufgenommen mit einem Mock-VNC-Host und Beispieldaten.
+
+![Dashboard mit live VNC-Stream](docs/screenshots/web-dashboard.png)
+
+![Dashboard auf Russisch](docs/screenshots/web-dashboard-ru.png)
+
+![Konfigurationseditor und Protokolle](docs/screenshots/web-config-editor.png)
+
 ## Endpunkte
 
 | Endpunkt | Zweck |
