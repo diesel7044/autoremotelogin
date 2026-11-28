@@ -1,0 +1,12 @@
+# Compiled binary and local runtime state.
+/autoremotelogin
+/backup/
+/logs/
+/state/
+/captures/
+/tmp/
+/lock/
+*.lock
+*.bak
+*.tmp
+.stop

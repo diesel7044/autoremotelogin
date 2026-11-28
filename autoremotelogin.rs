@@ -1,5 +1,5 @@
 // autoremotelogin - config driven remote session opener and optional recorder.
-// Single file, Rust standard library only. ASCII source.
+// Single file, Rust standard library only. UTF-8 source for UI translations.
 // Build: rustc --edition 2021 -O autoremotelogin.rs -o autoremotelogin
 
 use std::cmp::Ordering;
@@ -10,12 +10,12 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "2.2.0";
+const VERSION: &str = "3.0.0";
 const DEFAULT_CONFIG: &str = "autoremotelogin.conf.txt";
 
 // name, default, description
@@ -67,10 +67,15 @@ const SPECS: &[(&str, &str, &str)] = &[
     ("log_rotate_mb", "10", "Rotate log above this size in MiB"),
     ("log_redact", "true", "Remove secret values from logs"),
     ("hot_reload", "true", "Reload config when its mtime changes"),
-    ("web_enabled", "false", "Start JSON status listener"),
-    ("web_bind", "127.0.0.1", "Status listener bind address"),
+    ("web_enabled", "true", "Start the web UI and JSON status listener"),
+    ("web_bind", "0.0.0.0", "Web UI bind address; all interfaces by default"),
     ("web_port", "47891", "Web UI port, uncommon by default"),
+    ("web_auth", "true", "Require an access token for the web UI and API"),
+    ("web_insecure", "false", "Allow auth off on a non-loopback bind; unsafe"),
+    ("web_token", "", "Web UI token; empty means generated and printed at startup"),
+    ("web_language", "en", "Default UI language: en, ru, de, es, fr, zh"),
     ("web_fps", "24", "Live browser stream frame rate, 24 to 60"),
+    ("vnc_full_refresh_seconds", "30", "Force a full framebuffer refresh this often"),
     ("capture_enabled", "false", "Enable screen recording"),
     ("capture_path", "./captures", "Video and screenshot directory"),
     ("ffmpeg_path", "ffmpeg", "ffmpeg executable"),
@@ -197,10 +202,15 @@ log_level             = info
 log_rotate_mb         = 10
 log_redact            = true
 hot_reload            = true
-web_enabled           = false
-web_bind              = 127.0.0.1
+web_enabled           = true
+web_bind              = 0.0.0.0
 web_port              = 47891
+web_auth              = true
+web_insecure          = false
+web_token             =
+web_language          = en
 web_fps               = 24
+vnc_full_refresh_seconds = 30
 capture_enabled       = false
 capture_path          = ./captures
 ffmpeg_path           = ffmpeg
@@ -1065,14 +1075,30 @@ fn ensure_config(path: &Path) -> R<Config> {
             if let Some(p) = path.parent() { fs::create_dir_all(p).ok(); }
             fs::write(path, TEMPLATE).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("create template: {}", e)))?;
         }
+        // The template and restored config can hold passwords: never world-readable.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| AppError::new("E_CONFIG_WRITE", format!("chmod config: {}", e)))?;
     }
     load_config(path)
+}
+
+fn side_path(path: &Path, key: &str, suffix: &str) -> PathBuf {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let dir = parse_config(&text).ok().map(|c| c.get(None, key)).unwrap_or_default();
+    if !dir.is_empty() {
+        let p = PathBuf::from(expand_home(&dir));
+        if fs::create_dir_all(&p).is_ok() {
+            let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("config");
+            return p.join(format!("{}.{}", base, suffix));
+        }
+    }
+    path.with_extension(suffix)
 }
 
 struct ConfigLock { path: PathBuf }
 impl ConfigLock {
     fn acquire(path: &Path, seconds: u64) -> R<ConfigLock> {
-        let lock = path.with_extension("lock");
+        let lock = side_path(path, "lock_dir", "lock");
         let deadline = Instant::now() + Duration::from_secs(seconds.max(1));
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&lock) {
@@ -1093,10 +1119,32 @@ impl ConfigLock {
 }
 impl Drop for ConfigLock { fn drop(&mut self) { let _ = fs::remove_file(&self.path); } }
 
-fn config_set_key(path: &Path, host_name: Option<&str>, key: &str, value: &str, dry: bool) -> R<String> {
-    let lock = ConfigLock::acquire(path, 10)?;
-    let _ = &lock;
+fn valid_host_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 128 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn valid_config_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 64 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn valid_config_value(v: &str) -> bool {
+    v.len() <= 8192 && !v.contains('\n') && !v.contains('\r')
+}
+
+fn config_write_pairs(path: &Path, host_name: Option<&str>, pairs: &[(&str, &str)], dry: bool) -> R<Vec<String>> {
+    if let Some(n) = host_name {
+        if !valid_host_name(n) { return Err(AppError::new("E_CONFIG_PARSE", "invalid host name")); }
+    }
+    for (k, v) in pairs {
+        if !valid_config_key(k) || !valid_config_value(v) {
+            return Err(AppError::new("E_CONFIG_PARSE", "invalid config key or value"));
+        }
+    }
+    let _lock = ConfigLock::acquire(path, 10)?;
     let text = fs::read_to_string(path).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("read {}: {}", path.display(), e)))?;
+    if !dry && !parse_config(&text).map(|c| c.flag(None, "enable_autoconfig")).unwrap_or(true) {
+        return Err(AppError::new("E_CONFIG_PARSE", "enable_autoconfig=false; config is read-only"));
+    }
     let want = match host_name { Some(n) => format!("host \"{}\"", n), None => "defaults".to_string() };
     let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
     let mut section: Option<String> = None;
@@ -1110,50 +1158,90 @@ fn config_set_key(path: &Path, host_name: Option<&str>, key: &str, value: &str, 
             if inner == want { start = Some(i + 1); end = lines.len(); }
         }
     }
-    let (begin, end) = match start {
-        Some(x) => (x, end),
+    let begin = match start {
+        Some(x) => x,
         None => {
             lines.push(String::new()); lines.push(format!("[{}]", want));
-            (lines.len() - 1, lines.len())
+            lines.len() - 1
         }
     };
-    let mut old = String::new();
-    let mut found = false;
-    for i in begin..end {
-        let t = lines[i].trim();
-        if t.starts_with('[') && t.ends_with(']') { break; }
-        if let Some((k, _)) = t.split_once('=') {
-            if k.trim() == key {
-                old = lines[i].split_once('=').unwrap().1.trim().trim_matches('"').to_string();
-                lines[i] = format!("{:<24} = {}", key, value);
-                found = true; break;
+    let mut olds = Vec::new();
+    for (key, value) in pairs {
+        let mut old = String::new(); let mut found = false;
+        for i in begin..end {
+            if i >= lines.len() { break; }
+            let t = lines[i].trim();
+            if t.starts_with('[') && t.ends_with(']') { break; }
+            if let Some((k, v)) = t.split_once('=') {
+                if k.trim() == *key {
+                    old = v.trim().trim_matches('"').to_string();
+                    lines[i] = format!("{:<24} = {}", key, value);
+                    found = true; break;
+                }
             }
         }
+        if !found { lines.insert(end, format!("{:<24} = {}", key, value)); end += 1; }
+        olds.push(old);
     }
-    if !found { lines.insert(end, format!("{:<24} = {}", key, value)); }
-    if dry { return Ok(old); }
+    if dry { return Ok(olds); }
     if let Some(p) = path.parent() { fs::create_dir_all(p).ok(); }
     let backup_dir = parse_config(&text).ok().map(|c| c.get(None, "config_backup_dir")).unwrap_or_else(|| "./backup".into());
     let bak_dir = PathBuf::from(backup_dir);
     fs::create_dir_all(&bak_dir).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("backup dir: {}", e)))?;
     let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("config.txt");
-    let bak = bak_dir.join(format!("{}.{}.bak", base, now_secs()));
-    fs::copy(path, &bak).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("backup: {}", e)))?;
-    fs::copy(path, path.with_extension("bak")).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("backup: {}", e)))?;
-    let tmp = path.with_extension("tmp");
+    fs::copy(path, bak_dir.join(format!("{}.{}.bak", base, now_secs()))).ok();
+    fs::copy(path, path.with_extension("bak")).ok();
+    let tmp = side_path(path, "tmp_dir", "tmp");
     let mut f = File::create(&tmp).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}: {}", tmp.display(), e)))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("chmod: {}", e)))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).ok();
     for l in lines { writeln!(f, "{}", l).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("write: {}", e)))?; }
     f.flush().map_err(|e| AppError::new("E_CONFIG_WRITE", format!("flush: {}", e)))?;
     f.sync_all().map_err(|e| AppError::new("E_CONFIG_WRITE", format!("sync: {}", e)))?;
     drop(f);
     fs::rename(&tmp, path).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("rename: {}", e)))?;
-    Ok(old)
+    Ok(olds)
+}
+
+fn config_set_key(path: &Path, host_name: Option<&str>, key: &str, value: &str, dry: bool) -> R<String> {
+    let mut old = config_write_pairs(path, host_name, &[(key, value)], dry)?;
+    Ok(old.remove(0))
+}
+
+fn config_remove_host(path: &Path, name: &str) -> R<()> {
+    if !valid_host_name(name) { return Err(AppError::new("E_CONFIG_PARSE", "invalid host name")); }
+    let _lock = ConfigLock::acquire(path, 10)?;
+    let text = fs::read_to_string(path).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("read: {}", e)))?;
+    let want = format!("[host \"{}\"]", name);
+    let mut out = Vec::new(); let mut skip = false; let mut found = false;
+    for l in text.lines() {
+        let t = l.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            skip = t == want;
+            if skip { found = true; }
+        }
+        if !skip { out.push(l.to_string()); }
+    }
+    if !found { return Err(AppError::new("E_CONFIG_PARSE", format!("unknown host {}", name))); }
+    let parsed = parse_config(&text).ok();
+    let backup_dir = parsed.map(|c| c.get(None, "config_backup_dir")).unwrap_or_else(|| "./backup".into());
+    let bak_dir = PathBuf::from(backup_dir);
+    fs::create_dir_all(&bak_dir).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("backup dir: {}", e)))?;
+    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("config.txt");
+    fs::copy(path, bak_dir.join(format!("{}.{}.bak", base, now_secs()))).ok();
+    fs::copy(path, path.with_extension("bak")).ok();
+    let tmp = side_path(path, "tmp_dir", "tmp");
+    let mut f = File::create(&tmp).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("tmp: {}", e)))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).ok();
+    for l in out { writeln!(f, "{}", l).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("write: {}", e)))?; }
+    f.sync_all().map_err(|e| AppError::new("E_CONFIG_WRITE", format!("sync: {}", e)))?;
+    drop(f);
+    fs::rename(&tmp, path).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("rename: {}", e)))?;
+    Ok(())
 }
 
 // ---------------- logging ----------------
 
-struct Logger { dir: PathBuf, file: String, max: u64, redact: Vec<String>, enabled: bool, json: bool, quiet: bool }
+struct Logger { dir: PathBuf, file: String, max: u64, redact: Vec<String>, enabled: bool, json: bool, quiet: bool, min_level: u8 }
 impl Logger {
     fn new(c: &Config, json: bool, quiet: bool) -> Logger {
         let mut redact = Vec::new();
@@ -1166,14 +1254,23 @@ impl Logger {
         };
         collect(None);
         for h in &c.hosts { collect(Some(h)); }
+        for key in ["web_token", "rdp_gateway_pass"] {
+            let v = c.get(None, key);
+            if !v.is_empty() && !redact.contains(&v) { redact.push(v); }
+        }
         Logger {
             dir: PathBuf::from(c.get(None, "log_dir")),
             file: c.get(None, "log_file"),
             max: c.num(None, "log_rotate_mb") * 1024 * 1024,
             redact, enabled: c.flag(None, "log_redact"), json, quiet,
+            min_level: match c.get(None, "log_level").as_str() {
+                "debug" => 0, "warn" => 2, "error" => 3, _ => 1,
+            },
         }
     }
     fn log(&self, level: &str, code: &str, host: &str, msg: &str) {
+        let n = match level { "debug" => 0, "info" => 1, "warn" => 2, _ => 3 };
+        if n < self.min_level { return; }
         let mut m = msg.to_string();
         if self.enabled { for s in &self.redact { m = m.replace(s, "[REDACTED]"); } }
         let line = if self.json {
@@ -1189,7 +1286,10 @@ impl Logger {
                 let _ = fs::rename(&p, rotated);
             }
         }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&p) { writeln!(f, "{}", line).ok(); }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&p) {
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+            writeln!(f, "{}", line).ok();
+        }
     }
 }
 
@@ -1347,12 +1447,32 @@ fn ard_auth(s: &mut TcpStream, user: &str, pass: &str) -> R<()> {
     Ok(())
 }
 
-fn vnc_set_format(v: &mut Vnc) -> R<()> {
+// RFB pseudo-encodings (RFC/ITRF rfbproto): -223, -224, -308.
+const ENC_DESKTOP_SIZE: u32 = 0xffff_ff21;
+const ENC_LAST_RECT: u32 = 0xffff_ff20;
+const ENC_EXT_DESKTOP_SIZE: u32 = 0xffff_feb4;
+
+fn vnc_set_format(v: &mut Vnc, want_w: u16, want_h: u16) -> R<()> {
+    // 32 bpp, big-endian, red shift 16: matches the rgb24 framebuffer layout.
     let pf = [24u8,24, 1,1, 0,255, 0,255, 0,255, 16,8,0, 0,0,0];
     let mut msg = vec![0u8,0,0,0]; msg.extend_from_slice(&pf);
     v.s.write_all(&msg).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("pixel format: {}", e)))?;
-    let enc = [2u8,0,0,0, 0,1, 0,0,0,0];
-    v.s.write_all(&enc).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("encodings: {}", e)))?; v.s.flush().ok();
+    // Raw plus the two desktop-size pseudo encodings: resize is a protocol event,
+    // not a reason to tear down the whole session.
+    let mut enc = vec![2u8,0,0,3];
+    for e in [0u32, ENC_DESKTOP_SIZE, ENC_EXT_DESKTOP_SIZE] { enc.extend_from_slice(&e.to_be_bytes()); }
+    v.s.write_all(&enc).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("encodings: {}", e)))?;
+    if want_w > 0 && want_h > 0 {
+        // Ask the server for a specific framebuffer size using ExtendedDesktopSize.
+        let mut req = vec![3u8, 0, 0, 0, 0, 1];
+        req.extend_from_slice(&0u16.to_be_bytes());
+        req.extend_from_slice(&0u16.to_be_bytes());
+        req.extend_from_slice(&want_w.to_be_bytes());
+        req.extend_from_slice(&want_h.to_be_bytes());
+        req.extend_from_slice(&ENC_EXT_DESKTOP_SIZE.to_be_bytes());
+        v.s.write_all(&req).map_err(|e| AppError::new("E_PROTO_HANDSHAKE", format!("size request: {}", e)))?;
+    }
+    v.s.flush().ok();
     Ok(())
 }
 
@@ -1368,6 +1488,9 @@ struct VncSession {
     v: Vnc,
     fb: Vec<u8>,
     pending: Vec<u8>,
+    last_full: Instant,
+    full_interval: Duration,
+    resized: bool,
 }
 
 impl VncSession {
@@ -1376,16 +1499,32 @@ impl VncSession {
         if v.w == 0 || v.h == 0 || v.w > 8192 || v.h > 8192 {
             return Err(AppError::new("E_PROTO_HANDSHAKE", format!("implausible framebuffer {}x{}", v.w, v.h)));
         }
-        vnc_set_format(&mut v)?;
+        let depth = c.num(Some(h), "color_depth");
+        if depth != 24 { return Err(AppError::new("E_CONFIG_PARSE", "color_depth must be 24 for rgb24 framebuffer")); }
+        let raw_w = c.num(Some(h), "screen_width");
+        let raw_h = c.num(Some(h), "screen_height");
+        if raw_w > 8192 || raw_h > 8192 {
+            return Err(AppError::new("E_CONFIG_PARSE", "screen_width and screen_height must be 0..8192"));
+        }
+        let want_w = raw_w as u16;
+        let want_h = raw_h as u16;
+        vnc_set_format(&mut v, want_w, want_h)?;
         let size = v.w as usize * v.h as usize * 3;
-        let mut s = VncSession { v, fb: vec![0u8; size], pending: Vec::new() };
+        let seconds = c.num(None, "vnc_full_refresh_seconds").max(5).min(3600);
+        let mut s = VncSession {
+            v, fb: vec![0u8; size], pending: Vec::new(),
+            last_full: Instant::now(), full_interval: Duration::from_secs(seconds), resized: false,
+        };
         s.v.s.set_read_timeout(Some(Duration::from_millis(20))).ok();
         s.request(0)?;
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !s.parse()? {
+        let mut got_frame = false;
+        loop {
             s.fill(deadline)?;
-            if Instant::now() >= deadline { return Err(AppError::new("E_PROTO_HANDSHAKE", "timeout waiting for first framebuffer").retry()); }
+            got_frame |= s.parse()?;
+            if s.pending.is_empty() || Instant::now() >= deadline { break; }
         }
+        if !got_frame { return Err(AppError::new("E_PROTO_HANDSHAKE", "timeout waiting for first framebuffer").retry()); }
         Ok(s)
     }
 
@@ -1397,7 +1536,13 @@ impl VncSession {
         loop {
             match self.v.s.read(&mut tmp) {
                 Ok(0) => return Err(AppError::new("E_PROTO_HANDSHAKE", "vnc connection closed").retry()),
-                Ok(n) => { self.pending.extend_from_slice(&tmp[..n]); got = true; }
+                Ok(n) => {
+                    self.pending.extend_from_slice(&tmp[..n]); got = true;
+                    if self.pending.len() > 64 * 1024 * 1024 {
+                        return Err(AppError::new("E_PROTO_HANDSHAKE", "vnc update buffer overflow").retry());
+                    }
+                    if Instant::now() >= deadline { break; }
+                }
                 Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => {
                     if got || Instant::now() >= deadline { break; }
                 }
@@ -1405,6 +1550,16 @@ impl VncSession {
             }
         }
         Ok(())
+    }
+
+    fn apply_resize(&mut self, w: u16, h: u16) {
+        if w == 0 || h == 0 || w > 8192 || h > 8192 { return; }
+        if w == self.v.w && h == self.v.h { return; }
+        self.v.w = w; self.v.h = h;
+        self.fb = vec![0u8; w as usize * h as usize * 3];
+        // Force a full update on the next pump so the new buffer is repainted.
+        self.resized = true;
+        self.last_full = Instant::now() - self.full_interval;
     }
 
     fn parse(&mut self) -> R<bool> {
@@ -1417,6 +1572,8 @@ impl VncSession {
                     if nr > 4096 { return Err(AppError::new("E_PROTO_HANDSHAKE", "too many framebuffer rectangles")); }
                     let mut pos = 4usize;
                     let mut rects: Vec<(usize, usize, usize, usize, Vec<u8>)> = Vec::new();
+                    let mut resize: Option<(u16, u16)> = None;
+                    let mut resize_seen = false;
                     let mut complete = true;
                     for _ in 0..nr {
                         if self.pending.len() < pos + 12 { complete = false; break; }
@@ -1425,16 +1582,43 @@ impl VncSession {
                         let rw = u16::from_be_bytes([self.pending[pos+4], self.pending[pos+5]]) as usize;
                         let rh = u16::from_be_bytes([self.pending[pos+6], self.pending[pos+7]]) as usize;
                         let enc = u32::from_be_bytes([self.pending[pos+8], self.pending[pos+9], self.pending[pos+10], self.pending[pos+11]]);
-                        if enc >= 0xffff_0000 { pos += 12; continue; }
-                        if enc != 0 { return Err(AppError::new("E_PROTO_HANDSHAKE", format!("unexpected framebuffer encoding {}", enc))); }
+                        if enc == ENC_DESKTOP_SIZE {
+                            // No data; width/height in the header are the new size.
+                            resize = Some((rw as u16, rh as u16));
+                            resize_seen = true; rects.clear();
+                            pos += 12; continue;
+                        }
+                        if enc == ENC_EXT_DESKTOP_SIZE {
+                            // U8 count, U8[3] padding, then count * 16-byte screens.
+                            if self.pending.len() < pos + 16 { complete = false; break; }
+                            let n = self.pending[pos+12] as usize;
+                            let need = pos + 16 + n * 16;
+                            if self.pending.len() < need { complete = false; break; }
+                            // SCREEN: U32 id, U16 x, U16 y, U16 width, U16 height, U32 flags.
+                            let nw = u16::from_be_bytes([self.pending[pos+24], self.pending[pos+25]]);
+                            let nh = u16::from_be_bytes([self.pending[pos+26], self.pending[pos+27]]);
+                            if nw > 0 && nh > 0 { resize = Some((nw, nh)); resize_seen = true; rects.clear(); }
+                            pos = need; continue;
+                        }
+                        if enc == ENC_LAST_RECT { pos += 12; continue; }
+                        if enc >= 0xffff_0000 {
+                            return Err(AppError::new("E_PROTO_HANDSHAKE", format!("unsupported pseudo-encoding {:08x}", enc)));
+                        }
+                        if enc != 0 {
+                            return Err(AppError::new("E_PROTO_HANDSHAKE", format!("unexpected framebuffer encoding {}", enc)));
+                        }
                         let sz = rw * rh * 3;
                         if rw > 8192 || rh > 8192 || sz > 64 * 1024 * 1024 { return Err(AppError::new("E_PROTO_HANDSHAKE", "rectangle too large")); }
                         if self.pending.len() < pos + 12 + sz { complete = false; break; }
                         let data = self.pending[pos+12..pos+12+sz].to_vec();
-                        rects.push((x, y, rw, rh, data));
+                        if x + rw <= self.v.w as usize && y + rh <= self.v.h as usize {
+                            rects.push((x, y, rw, rh, data));
+                        }
                         pos += 12 + sz;
                     }
                     if !complete { return Ok(applied); }
+                    if resize_seen { rects.clear(); }
+                    if let Some((w, h)) = resize { self.apply_resize(w, h); }
                     for (x, y, rw, rh, data) in rects {
                         for row in 0..rh {
                             let dy = y + row;
@@ -1452,10 +1636,7 @@ impl VncSession {
                     applied = true;
                 }
                 1 => {
-                    if self.pending.len() < 6 { return Ok(applied); }
-                    let n = u16::from_be_bytes([self.pending[4], self.pending[5]]) as usize;
-                    if self.pending.len() < 6 + n * 3 { return Ok(applied); }
-                    self.pending.drain(..6 + n * 3);
+                    return Err(AppError::new("E_PROTO_HANDSHAKE", "colour map entries are not supported in true-colour mode"));
                 }
                 2 => { self.pending.drain(..1); }
                 3 => {
@@ -1469,11 +1650,26 @@ impl VncSession {
         }
     }
 
+    /// Read pending updates. Sends a full request periodically, or immediately
+    /// after a resize, so a lost or stale rectangle cannot corrupt the screen.
     fn pump(&mut self, wait: Duration) -> R<()> {
-        self.request(1)?;
+        // The refresh timer must fire even when a chatty server keeps the
+        // pending buffer non-empty. Dropping a partial update is safe: a full
+        // request resynchronises the whole framebuffer.
+        let full = self.resized || self.last_full.elapsed() >= self.full_interval;
+        if full {
+            self.pending.clear();
+            self.request(0)?;
+            self.last_full = Instant::now(); self.resized = false;
+        } else if self.pending.is_empty() {
+            self.request(1)?;
+        }
         let deadline = Instant::now() + wait;
-        self.fill(deadline)?;
-        self.parse()?;
+        loop {
+            self.fill(deadline)?;
+            let _ = self.parse()?;
+            if self.pending.is_empty() || Instant::now() >= deadline { break; }
+        }
         Ok(())
     }
 
@@ -1496,8 +1692,16 @@ fn do_login(c: &Config, h: &Host, progress: bool) -> R<()> {
     let host = c.get(Some(h), "host");
     let port = c.num(Some(h), "port") as u16;
     let user = c.get(Some(h), "username");
+    let dmode = c.get(Some(h), "disconnect_mode");
+    if dmode != "keep_session" && dmode != "logout" {
+        return Err(AppError::new("E_CONFIG_PARSE", "disconnect_mode must be keep_session or logout"));
+    }
     let pass = get_password(c, h);
-    let auth = c.get(Some(h), "auth_type").to_ascii_lowercase();
+    let mut auth = c.get(Some(h), "auth_type").to_ascii_lowercase();
+    if matches!(proto.as_str(), "http" | "https" | "redfish" | "webdav" | "ipmi" | "winrm")
+        && (auth == "ard30" || auth.is_empty()) {
+        auth = c.get(Some(h), "auth_scheme").to_ascii_lowercase();
+    }
     if progress { println!("login {} via {} -> {}:{}", h.name, proto, host, port); }
     match proto.as_str() {
         "vnc" | "ard" | "rfb" | "proxmox" | "vmware" => {
@@ -1505,17 +1709,34 @@ fn do_login(c: &Config, h: &Host, progress: bool) -> R<()> {
             let _ = &mut v;
         }
         "ssh" | "sftp" | "scp" | "x11" => {
-            let mut args: Vec<String> = vec!["-o".into(), "BatchMode=yes".into(), "-o".into(), format!("ConnectTimeout={}", c.secs(Some(h),"connect_timeout").max(1))];
-            if !pass.is_empty() {
-                args = vec!["-p".into(), pass.clone(), "ssh".into(), "-o".into(), "StrictHostKeyChecking=no".into()];
-            } else if !c.get(Some(h), "ssh_key_path").is_empty() {
-                args.push("-i".into()); args.push(expand_home(&c.get(Some(h), "ssh_key_path")));
-            }
+            let verify = c.flag(Some(h), "tls_verify");
+            let mut args: Vec<String> = vec![
+                "-o".into(), format!("ConnectTimeout={}", c.secs(Some(h), "connect_timeout").max(1)),
+                "-o".into(), format!("StrictHostKeyChecking={}", if verify { "accept-new" } else { "no" }),
+            ];
+            if port != 22 { args.push("-p".into()); args.push(port.to_string()); }
             if proto == "x11" { args.push("-X".into()); }
             args.push(format!("{}@{}", user, host));
             if proto == "sftp" || proto == "scp" { args.push("--".into()); args.push("true".into()); }
             else { args.push("true".into()); }
-            run_command("ssh", &args, &host, progress)?;
+            if !pass.is_empty() {
+                // ssh has no non-interactive password argument; sshpass is the
+                // standard wrapper. Fail loudly instead of sending a bogus -p.
+                if Command::new("sshpass").arg("-V").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
+                    let mut wrapped = vec!["-p".to_string(), pass.clone(), "ssh".to_string()];
+                    wrapped.extend(args);
+                    run_command("sshpass", &wrapped, &host, progress)?;
+                } else {
+                    return Err(AppError::new("E_PROTO_UNSUPPORTED", "ssh password auth requires sshpass").with(&host, "install sshpass or use ssh_key_path / an agent"));
+                }
+            } else {
+                if !c.get(Some(h), "ssh_key_path").is_empty() {
+                    let mut with_key = vec!["-i".to_string(), expand_home(&c.get(Some(h), "ssh_key_path"))];
+                    with_key.extend(args);
+                    args = with_key;
+                }
+                run_command("ssh", &args, &host, progress)?;
+            }
         }
         "rdp" | "xrdp" => {
             let client = if Command::new("xfreerdp").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() { "xfreerdp" } else { "rdesktop" };
@@ -1595,7 +1816,7 @@ fn do_login(c: &Config, h: &Host, progress: bool) -> R<()> {
             else if auth == "digest" { args.push("--digest".into()); args.push("-u".into()); args.push(format!("{}:{}", user, pass)); }
             else if auth == "form" {
                 let body = if c.get(Some(h), "http_body").is_empty() {
-                    format!("{}={}&{}={}", c.get(Some(h), "form_user_field"), user, c.get(Some(h), "form_pass_field"), pass)
+                    format!("{}={}&{}={}", url_enc(&c.get(Some(h), "form_user_field")), url_enc(&user), url_enc(&c.get(Some(h), "form_pass_field")), url_enc(&pass))
                 } else { c.get(Some(h), "http_body") };
                 args.push("-X".into()); args.push(method.clone());
                 args.push("--data".into()); args.push(body);
@@ -1607,7 +1828,11 @@ fn do_login(c: &Config, h: &Host, progress: bool) -> R<()> {
             args.push(url);
             let out = Command::new("curl").args(&args).output()
                 .map_err(|e| AppError::new("E_PROTO_UNSUPPORTED", format!("curl: {}", e)))?;
-            if !out.status.success() { return Err(AppError::new("E_AUTH_FAILED", "curl failed").with(&host, "check url and credentials")); }
+            let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let ok = code.starts_with('2') || code.starts_with('3');
+            if !out.status.success() || !ok {
+                return Err(AppError::new("E_AUTH_FAILED", format!("http status {}", code)).with(&host, "check url and credentials"));
+            }
         }
         "snmp" => {
             let args = vec!["-v".into(), c.get(Some(h), "snmp_version"), "-c".into(), pass, host.clone()];
@@ -1635,15 +1860,30 @@ fn do_login(c: &Config, h: &Host, progress: bool) -> R<()> {
         }
         "telnet" | "serial" => {
             let mut s = connect(&host, port, c.secs(Some(h), "connect_timeout").max(1))?;
-            s.set_read_timeout(Some(Duration::from_millis(300))).ok();
+            s.set_read_timeout(Some(Duration::from_millis(200))).ok();
+            let uprompt = c.get(Some(h), "login_prompt_user");
+            let pprompt = c.get(Some(h), "login_prompt_pass");
             let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf);
-            s.write_all(format!("{}\n", user).as_bytes()).ok();
-            thread::sleep(Duration::from_millis(200));
-            let _ = s.read(&mut buf);
-            s.write_all(format!("{}\n", pass).as_bytes()).ok();
-            thread::sleep(Duration::from_millis(200));
-            let _ = s.read(&mut buf);
+            let mut got_user = false; let mut got_pass = false;
+            let deadline = Instant::now() + Duration::from_secs(c.secs(Some(h), "connect_timeout").max(1));
+            while Instant::now() < deadline && !(got_user && got_pass) {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        if !got_user && (!uprompt.is_empty() && text.contains(&uprompt) || uprompt.is_empty()) {
+                            s.write_all(format!("{}\n", user).as_bytes()).ok(); got_user = true;
+                        }
+                        if got_user && !got_pass && (!pprompt.is_empty() && text.contains(&pprompt) || pprompt.is_empty()) {
+                            s.write_all(format!("{}\n", pass).as_bytes()).ok(); got_pass = true;
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
+            if !got_user || !got_pass {
+                return Err(AppError::new("E_AUTH_FAILED", "telnet login prompts not seen").with(&host, "check login_prompt_user and login_prompt_pass"));
+            }
         }
         "docker" | "kubectl" | "exec" => {
             let tpl = c.get(Some(h), "exec_command");
@@ -1667,9 +1907,18 @@ fn do_login(c: &Config, h: &Host, progress: bool) -> R<()> {
             run_command("smbclient", &args, &host, progress)?;
         }
         "ipmi" => {
-            if c.get(Some(h), "ipmi_tool") == "ipmitool" {
+            let tool = c.get(Some(h), "ipmi_tool");
+            if tool == "ipmitool" {
                 let args = vec!["-I".into(), "lanplus".into(), "-H".into(), host.clone(), "-U".into(), user, "-P".into(), pass, "chassis".into(), "power".into(), "status".into()];
                 run_command("ipmitool", &args, &host, progress)?;
+            } else if tool == "curl" {
+                let url = format!("https://{}:{}/redfish/v1/Chassis", host, port);
+                let mut args = vec!["-sS".into(), "-f".into(), "-o".into(), "/dev/null".into()];
+                if !c.flag(Some(h), "tls_verify") { args.push("-k".into()); }
+                args.push("-u".into()); args.push(format!("{}:{}", user, pass)); args.push(url);
+                run_command("curl", &args, &host, progress)?;
+            } else {
+                return Err(AppError::new("E_PROTO_UNSUPPORTED", format!("ipmi_tool {}", tool)).with(&host, "supported: curl, ipmitool"));
             }
         }
         "nx" => {
@@ -1819,6 +2068,7 @@ fn capture(c: &Config, h: &Host, progress: bool) -> R<()> {
     let mut last_hash = 0u64; let mut same_since = Instant::now();
     let frame_delay = Duration::from_nanos(1_000_000_000 / fps);
     loop {
+        if dir.join(".stop").exists() { if progress { println!("capture stop: requested"); } break; }
         let t = Instant::now();
         sess.pump(frame_delay.min(Duration::from_millis(5)))?;
         let hh = fnv(sess.frame());
@@ -1859,18 +2109,39 @@ fn retention(dir: &Path, days: u64) -> R<()> {
 
 // ---------------- discovery and autologin ----------------
 
-fn resolve_addresses(name: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+fn resolve_addresses(c: &Config, name: &str) -> Vec<(String, String)> {
+    let mut dns = Vec::new(); let mut tailscale = Vec::new(); let mut external = Vec::new();
     if let Ok(addrs) = (name, 0).to_socket_addrs() {
-        for a in addrs { out.push(("dns".into(), a.ip().to_string())); }
+        for a in addrs { dns.push(("dns".into(), a.ip().to_string())); }
     }
-    if let Ok(o) = Command::new("tailscale").args(["ip", "-4"]).output() {
-        for l in String::from_utf8_lossy(&o.stdout).lines() { if !l.trim().is_empty() { out.push(("tailscale".into(), l.trim().to_string())); } }
+    let iface = c.get(None, "tailscale_interface");
+    let mut args: Vec<&str> = vec!["ip", "-4"];
+    if !iface.is_empty() { args.push(&iface); }
+    if let Ok(o) = Command::new("tailscale").args(&args).output() {
+        for l in String::from_utf8_lossy(&o.stdout).lines() {
+            if !l.trim().is_empty() { tailscale.push(("tailscale".into(), l.trim().to_string())); }
+        }
     }
-    if let Ok(o) = Command::new("curl").args(["-sS", "--max-time", "3", "https://api.ipify.org"]).output() {
-        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        if !s.is_empty() { out.push(("external".into(), s)); }
+    if c.get(None, "external_ip_method") != "none" {
+        if let Ok(o) = Command::new("curl").args(["-sS", "--max-time", "3", "https://api.ipify.org"]).output() {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !s.is_empty() { external.push(("external".into(), s)); }
+        }
     }
+    let last = c.host(name).map(|h| c.get(Some(h), "host")).filter(|s| !s.is_empty())
+        .map(|s| vec![("last_known".into(), s)]).unwrap_or_default();
+    let mut out = Vec::new();
+    for m in c.get(None, "discovery_priority").split(',') {
+        match m.trim() {
+            "hostname" | "dns" => out.extend(dns.drain(..)),
+            "tailscale" => out.extend(tailscale.drain(..)),
+            "external" => out.extend(external.drain(..)),
+            "last_known" => out.extend(last.iter().cloned()),
+            _ => {}
+        }
+    }
+    out.extend(dns); out.extend(tailscale); out.extend(external); out.extend(last);
+    out.dedup();
     out
 }
 
@@ -1878,7 +2149,8 @@ fn autologin(cfg_path: &Path, args: &[String], dry: bool, json: bool) -> R<()> {
     if args.len() < 4 { return Err(AppError::new("E_CONFIG_PARSE", "usage: autologin NAME PROTOCOL USER PASSWORD [PORT]")); }
     let name = &args[0]; let proto = &args[1]; let user = &args[2]; let pass = &args[3];
     let port = args.get(4).cloned().unwrap_or_else(|| default_port(proto).to_string());
-    let adds = resolve_addresses(name);
+    let current = ensure_config(cfg_path)?;
+    let adds = resolve_addresses(&current, name);
     let primary = adds.iter().find(|a| a.0 == "dns").or_else(|| adds.first()).map(|a| a.1.clone()).unwrap_or_else(|| name.clone());
     let ts = adds.iter().find(|a| a.0 == "tailscale").map(|a| a.1.clone()).unwrap_or_default();
     let ext = adds.iter().find(|a| a.0 == "external").map(|a| a.1.clone()).unwrap_or_default();
@@ -1892,8 +2164,13 @@ fn autologin(cfg_path: &Path, args: &[String], dry: bool, json: bool) -> R<()> {
         for (k, v) in pairs { println!("  {:<24} = {}", k, v); }
         return Ok(());
     }
-    for (k, v, _) in SPECS { config_set_key(cfg_path, Some(name), k, v, false)?; }
-    for (k, v) in pairs { config_set_key(cfg_path, Some(name), k, v, false)?; }
+    if !current.flag(None, "config_auto_write") {
+        return Err(AppError::new("E_CONFIG_PARSE", "config_auto_write=false; refusing to write host"));
+    }
+    // One locked rewrite instead of one rewrite (and backup) per key.
+    let mut all: Vec<(&str, &str)> = SPECS.iter().map(|(k, v, _)| (*k, *v)).collect();
+    all.extend(pairs.iter().copied());
+    config_write_pairs(cfg_path, Some(name), &all, false)?;
     let c = load_config(cfg_path)?;
     let h = c.host(name).ok_or_else(|| AppError::new("E_CONFIG_PARSE", "host missing after write"))?;
     if json {
@@ -1998,87 +2275,195 @@ fn repair(c: &Config, hname: &str) -> R<()> {
 
 // ---------------- full web UI ----------------
 
+const I18N_JSON: &str = r#"{"en":{"status":"Status","hosts":"Hosts","live":"Live screen and remote control","config":"Config editor","screenshots":"Screenshots","videos":"Videos","logs":"Logs","docs":"Documentation","about":"About","hostCol":"Host","protocolCol":"Protocol","addressCol":"Address","actionsCol":"Actions","ping":"Ping","login":"Login","record":"Record","shot":"Shot","del":"Delete","addHost":"Add host","connectScreen":"Connect screen","saveShot":"Save screenshot","sendKeys":"Send keys","sendKey":"Send key","set":"Set","refresh":"Refresh","language":"Language","logout":"Log out","token":"Access token","signIn":"Sign in","authHint":"Enter the token printed at startup or set in the config.","authDenied":"Access denied","userName":"User","password":"Password","hostName":"Host name","port":"Port","key":"Key","value":"Value","keysym":"Keysym (hex)","typeText":"Type text","running":"running","ok":"OK","failed":"failed","uptime":"Uptime","sessions":"Active sessions","errors":"Errors","noHosts":"No hosts yet","streamError":"Stream error","saved":"Saved","confirmDelete":"Delete this host?","autologin":"Auto login","autologinBtn":"Add and login","allSettings":"All settings","noFiles":"No files","fps":"FPS","helpText":"Use the token printed at startup or set in the config. Click the screen to send pointer events; type text to send keys.","hostAdded":"Host added","configSaved":"Setting saved","streamOn":"Stream connected","reconnect":"Reconnect","loginTitle":"Sign in to autoremotelogin","protocols":"Protocols","reload":"Reload config","close":"Close","secureNote":"A token is required because the UI listens on all interfaces.","tagline":"Config-driven login, streaming and recording","activeHosts":"Hosts online"},"ru":{"status":"Статус","hosts":"Хосты","live":"Живой экран и управление","config":"Редактор конфига","screenshots":"Скриншоты","videos":"Видео","logs":"Логи","docs":"Документация","about":"О программе","hostCol":"Хост","protocolCol":"Протокол","addressCol":"Адрес","actionsCol":"Действия","ping":"Пинг","login":"Логин","record":"Запись","shot":"Снимок","del":"Удалить","addHost":"Добавить хост","connectScreen":"Подключить экран","saveShot":"Сохранить снимок","sendKeys":"Отправить текст","sendKey":"Отправить клавишу","set":"Записать","refresh":"Обновить","language":"Язык","logout":"Выйти","token":"Токен доступа","signIn":"Войти","authHint":"Введите токен из вывода при запуске или из конфига.","authDenied":"Доступ запрещён","userName":"Пользователь","password":"Пароль","hostName":"Имя хоста","port":"Порт","key":"Ключ","value":"Значение","keysym":"Код клавиши (hex)","typeText":"Введите текст","running":"работает","ok":"ОК","failed":"ошибка","uptime":"Время работы","sessions":"Активные сессии","errors":"Ошибки","noHosts":"Хостов пока нет","streamError":"Ошибка потока","saved":"Сохранено","confirmDelete":"Удалить этот хост?","autologin":"Автовход","autologinBtn":"Добавить и войти","allSettings":"Все настройки","noFiles":"Файлов нет","fps":"Кадров/с","helpText":"Токен из вывода при запуске или из конфига. Клик по экрану отправляет указатель, ввод текста отправляет клавиши.","hostAdded":"Хост добавлен","configSaved":"Настройка сохранена","streamOn":"Поток подключён","reconnect":"Переподключить","loginTitle":"Вход в autoremotelogin","protocols":"Протоколы","reload":"Перезагрузить конфиг","close":"Закрыть","secureNote":"Токен обязателен: интерфейс слушает все сетевые интерфейсы.","tagline":"Автовход, поток и запись по конфигурации","activeHosts":"Хосты онлайн"},"de":{"status":"Status","hosts":"Hosts","live":"Live-Bildschirm und Fernsteuerung","config":"Konfigurationseditor","screenshots":"Bildschirmfotos","videos":"Videos","logs":"Protokolle","docs":"Dokumentation","about":"Über","hostCol":"Host","protocolCol":"Protokoll","addressCol":"Adresse","actionsCol":"Aktionen","ping":"Ping","login":"Anmelden","record":"Aufzeichnen","shot":"Schnappschuss","del":"Löschen","addHost":"Host hinzufügen","connectScreen":"Bildschirm verbinden","saveShot":"Bildschirmfoto speichern","sendKeys":"Text senden","sendKey":"Taste senden","set":"Setzen","refresh":"Aktualisieren","language":"Sprache","logout":"Abmelden","token":"Zugriffstoken","signIn":"Anmelden","authHint":"Geben Sie das beim Start ausgegebene oder in der Konfiguration gesetzte Token ein.","authDenied":"Zugriff verweigert","userName":"Benutzer","password":"Passwort","hostName":"Hostname","port":"Port","key":"Schlüssel","value":"Wert","keysym":"Keysym (hex)","typeText":"Text eingeben","running":"läuft","ok":"OK","failed":"fehlgeschlagen","uptime":"Laufzeit","sessions":"Aktive Sitzungen","errors":"Fehler","noHosts":"Noch keine Hosts","streamError":"Streamfehler","saved":"Gespeichert","confirmDelete":"Diesen Host löschen?","autologin":"Auto-Login","autologinBtn":"Hinzufügen und anmelden","allSettings":"Alle Einstellungen","noFiles":"Keine Dateien","fps":"Bilder/s","helpText":"Token aus der Startausgabe oder aus der Konfiguration. Ein Klick auf den Bildschirm sendet Mausereignisse, Text sendet Tastatureingaben.","hostAdded":"Host hinzugefügt","configSaved":"Einstellung gespeichert","streamOn":"Stream verbunden","reconnect":"Verbinden","loginTitle":"Anmeldung bei autoremotelogin","protocols":"Protokolle","reload":"Konfiguration neu laden","close":"Schließen","secureNote":"Ein Token ist erforderlich, da die Oberfläche auf allen Schnittstellen lauscht.","tagline":"Anmeldung, Streaming und Aufzeichnung per Konfiguration","activeHosts":"Hosts online"},"es":{"status":"Estado","hosts":"Hosts","live":"Pantalla en vivo y control remoto","config":"Editor de configuración","screenshots":"Capturas","videos":"Vídeos","logs":"Registros","docs":"Documentación","about":"Acerca de","hostCol":"Host","protocolCol":"Protocolo","addressCol":"Dirección","actionsCol":"Acciones","ping":"Ping","login":"Iniciar sesión","record":"Grabar","shot":"Captura","del":"Eliminar","addHost":"Añadir host","connectScreen":"Conectar pantalla","saveShot":"Guardar captura","sendKeys":"Enviar texto","sendKey":"Enviar tecla","set":"Establecer","refresh":"Actualizar","language":"Idioma","logout":"Cerrar sesión","token":"Token de acceso","signIn":"Entrar","authHint":"Introduzca el token mostrado al iniciar o configurado en el archivo.","authDenied":"Acceso denegado","userName":"Usuario","password":"Contraseña","hostName":"Nombre del host","port":"Puerto","key":"Clave","value":"Valor","keysym":"Keysym (hex)","typeText":"Escriba texto","running":"en ejecución","ok":"Correcto","failed":"fallido","uptime":"Tiempo activo","sessions":"Sesiones activas","errors":"Errores","noHosts":"Aún no hay hosts","streamError":"Error de flujo","saved":"Guardado","confirmDelete":"¿Eliminar este host?","autologin":"Inicio automático","autologinBtn":"Añadir y entrar","allSettings":"Todas las opciones","noFiles":"Sin archivos","fps":"FPS","helpText":"Use el token mostrado al iniciar o configurado en el archivo. Haga clic en la pantalla para enviar el puntero; escriba texto para enviar teclas.","hostAdded":"Host añadido","configSaved":"Opción guardada","streamOn":"Flujo conectado","reconnect":"Reconectar","loginTitle":"Entrar en autoremotelogin","protocols":"Protocolos","reload":"Recargar configuración","close":"Cerrar","secureNote":"Se requiere token porque la interfaz escucha en todas las interfaces.","tagline":"Inicio de sesión, flujo y grabación por configuración","activeHosts":"Hosts en línea"},"fr":{"status":"État","hosts":"Hôtes","live":"Écran en direct et contrôle à distance","config":"Éditeur de configuration","screenshots":"Captures","videos":"Vidéos","logs":"Journaux","docs":"Documentation","about":"À propos","hostCol":"Hôte","protocolCol":"Protocole","addressCol":"Adresse","actionsCol":"Actions","ping":"Ping","login":"Connexion","record":"Enregistrer","shot":"Capture","del":"Supprimer","addHost":"Ajouter un hôte","connectScreen":"Connecter l'écran","saveShot":"Sauvegarder la capture","sendKeys":"Envoyer le texte","sendKey":"Envoyer une touche","set":"Définir","refresh":"Actualiser","language":"Langue","logout":"Déconnexion","token":"Jeton d'accès","signIn":"Se connecter","authHint":"Saisissez le jeton affiché au démarrage ou défini dans la configuration.","authDenied":"Accès refusé","userName":"Utilisateur","password":"Mot de passe","hostName":"Nom d'hôte","port":"Port","key":"Clé","value":"Valeur","keysym":"Keysym (hex)","typeText":"Saisir du texte","running":"en cours","ok":"OK","failed":"échec","uptime":"Durée","sessions":"Sessions actives","errors":"Erreurs","noHosts":"Aucun hôte","streamError":"Erreur de flux","saved":"Enregistré","confirmDelete":"Supprimer cet hôte ?","autologin":"Connexion auto","autologinBtn":"Ajouter et connecter","allSettings":"Tous les paramètres","noFiles":"Aucun fichier","fps":"IPS","helpText":"Utilisez le jeton affiché au démarrage ou défini dans la configuration. Cliquez sur l'écran pour envoyer le pointeur ; saisissez du texte pour envoyer des touches.","hostAdded":"Hôte ajouté","configSaved":"Paramètre enregistré","streamOn":"Flux connecté","reconnect":"Reconnecter","loginTitle":"Connexion à autoremotelogin","protocols":"Protocoles","reload":"Recharger la configuration","close":"Fermer","secureNote":"Un jeton est requis car l'interface écoute sur toutes les interfaces.","tagline":"Connexion, flux et enregistrement pilotés par la configuration","activeHosts":"Hôtes en ligne"},"zh":{"status":"状态","hosts":"主机","live":"实时画面与远程控制","config":"配置编辑器","screenshots":"截图","videos":"录像","logs":"日志","docs":"文档","about":"关于","hostCol":"主机","protocolCol":"协议","addressCol":"地址","actionsCol":"操作","ping":"Ping","login":"登录","record":"录制","shot":"截图","del":"删除","addHost":"添加主机","connectScreen":"连接画面","saveShot":"保存截图","sendKeys":"发送文本","sendKey":"发送按键","set":"设置","refresh":"刷新","language":"语言","logout":"退出","token":"访问令牌","signIn":"登录","authHint":"请输入启动时打印的令牌或配置中设置的令牌。","authDenied":"访问被拒绝","userName":"用户","password":"密码","hostName":"主机名","port":"端口","key":"键","value":"值","keysym":"按键码（十六进制）","typeText":"输入文本","running":"运行中","ok":"正常","failed":"失败","uptime":"运行时间","sessions":"活动会话","errors":"错误","noHosts":"暂无主机","streamError":"视频流错误","saved":"已保存","confirmDelete":"删除此主机？","autologin":"自动登录","autologinBtn":"添加并登录","allSettings":"全部设置","noFiles":"没有文件","fps":"帧率","helpText":"使用启动时打印的令牌或配置中的令牌。点击画面发送鼠标事件，输入文本发送按键。","hostAdded":"主机已添加","configSaved":"设置已保存","streamOn":"视频流已连接","reconnect":"重新连接","loginTitle":"登录 autoremotelogin","protocols":"协议","reload":"重新加载配置","close":"关闭","secureNote":"界面监听所有网络接口，因此必须提供令牌。","tagline":"配置驱动的登录、串流与录制","activeHosts":"在线主机"}}"#;
+
+const UI_LANGS: &[&str] = &["en","ru","de","es","fr","zh"];
+
+fn web_html(lang: &str) -> String {
+    let lang = if UI_LANGS.contains(&lang) { lang } else { "en" };
+    WEB_HTML.replace("/*I18N*/", I18N_JSON).replace("/*LANG*/", lang)
+}
+
 const WEB_HTML: &str = r#"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>autoremotelogin</title>
+<html lang="/*LANG*/"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>autoremotelogin v3</title>
 <style>
-body{font-family:-apple-system,Segoe UI,monospace;background:linear-gradient(135deg,#0b1020,#111827);color:#e5e7eb;margin:0;padding:20px}
-h1{font-size:22px;color:#7dd3fc;margin:0 0 6px;text-shadow:0 0 12px #38bdf866}
-h2{font-size:15px;color:#93c5fd;border-bottom:1px solid #334155;padding-bottom:4px;margin-top:18px}
-table{border-collapse:collapse;width:100%;margin-bottom:10px;background:#0f172a}
-td,th{border:1px solid #334155;padding:6px;font-size:12px}
-th{background:#1e293b;color:#93c5fd;text-align:left}
-button,input,select{background:#1e293b;color:#e2e8f0;border:1px solid #475569;padding:4px 8px;border-radius:6px}
-button{cursor:pointer;transition:.15s} button:hover{background:#2563eb;color:#fff}
-pre{background:#020617;padding:10px;border:1px solid #334155;border-radius:8px;max-height:220px;overflow:auto;color:#a7f3d0}
-#screen{background:#000;border:1px solid #475569;border-radius:8px;max-width:100%;cursor:crosshair;box-shadow:0 4px 18px #0008}
-.row{margin:8px 0} .ok{color:#86efac} .bad{color:#fca5a5}
-a{color:#7dd3fc} video{border:1px solid #475569;border-radius:8px;background:#000}
+:root{color-scheme:dark;--bg:#0b1020;--panel:#111827;--line:#334155;--fg:#e5e7eb;--accent:#7dd3fc;--muted:#94a3b8;--ok:#86efac;--bad:#fca5a5}
+body.light{color-scheme:light;--bg:#f1f5f9;--panel:#fff;--line:#cbd5e1;--fg:#0f172a;--accent:#0369a1;--muted:#475569;--ok:#15803d;--bad:#b91c1c}
+*{box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,monospace;background:linear-gradient(135deg,var(--bg),var(--panel));color:var(--fg);margin:0;padding:18px 22px;min-height:100vh}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:14px}
+h1{font-size:22px;color:var(--accent);margin:0;text-shadow:0 0 14px #38bdf866}
+h2{font-size:15px;color:var(--accent);margin:0 0 10px;border-bottom:1px solid var(--line);padding-bottom:5px}
+h3{font-size:12px;color:var(--muted);margin:12px 0 5px}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+button,input,select{background:var(--panel);color:var(--fg);border:1px solid var(--line);padding:6px 10px;border-radius:7px;font:inherit;font-size:12px}
+button{cursor:pointer;transition:.15s}button:hover{border-color:var(--accent);color:var(--accent)}
+button.primary{background:#1d4ed8;color:#fff;border-color:#1d4ed8}button.primary:hover{background:#2563eb;color:#fff}
+button.danger:hover{border-color:var(--bad);color:var(--bad)}
+input[type=password]{min-width:150px}
+.card{background:#0f172acc;border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px;box-shadow:0 6px 22px #0004}
+body.light .card{background:#ffffffcc}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px}
+.cards .card{margin:0}
+.card h3{font-size:11px;text-transform:uppercase;letter-spacing:.08em}
+.big{font-size:22px;color:var(--accent)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+.spacer{flex:1}
+table{border-collapse:collapse;width:100%;font-size:12px}
+td,th{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left}
+th{color:var(--muted);font-weight:600}
+pre{background:#020617;color:#a7f3d0;padding:10px;border:1px solid var(--line);border-radius:8px;max-height:230px;overflow:auto;font-size:11px;white-space:pre-wrap}
+body.light pre{background:#f8fafc;color:#0f172a}
+#screen{background:#000;border:1px solid var(--line);border-radius:9px;max-width:100%;cursor:crosshair;box-shadow:0 5px 20px #0008;display:block;min-height:80px}
+video{max-width:100%;width:480px;border:1px solid var(--line);border-radius:9px;background:#000}
+.thumb{width:110px;height:72px;object-fit:cover;border:1px solid var(--line);border-radius:6px;margin:4px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.muted{color:var(--muted)}
+.badge{display:inline-block;padding:2px 7px;border:1px solid var(--line);border-radius:99px;font-size:11px;color:var(--muted)}
+.overlay{position:fixed;inset:0;background:#020617ee;display:flex;align-items:center;justify-content:center;z-index:10}
+.overlay[hidden]{display:none}
+.dialog{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px;width:min(420px,92vw);box-shadow:0 20px 60px #000a}
+.dialog input{display:block;width:100%;margin:10px 0}
+.dialog .row{justify-content:flex-end}
 </style></head><body>
-<h1>autoremotelogin v2.2 - remote session manager</h1>
-<div id="status"></div>
-<h2>Hosts</h2><table id="hosts"><tr><th>host</th><th>protocol</th><th>address</th><th>actions</th></tr></table>
-<h2>Live screen and remote control</h2>
-<div class="row"><select id="screenhost"></select><button onclick="refreshScreen()">connect screen</button>
-<button onclick="takeShot()">save screenshot</button></div>
-<img id="screen" alt="no screen" onclick="clickScreen(event)">
-<div class="row"><input id="keytext" placeholder="type text" size="40">
-<button onclick="sendKeys()">send keys</button>
-<input id="keysym" placeholder="keysym hex, e.g. ff0d" size="18">
-<button onclick="sendKeysym()">send key</button></div>
-<h2>Config editor</h2>
-<div class="row"><select id="cfghost"></select><input id="cfgkey" placeholder="key" size="24">
-<input id="cfgvalue" placeholder="value" size="30"><button onclick="setConfig()">set</button></div>
-<pre id="diff"></pre>
-<h2>Screenshots</h2><div id="shots"></div>
-<h2>Videos</h2><div id="videos"></div><video id="player" controls width="480"></video>
-<h2>Logs</h2><pre id="logs"></pre>
+<div id="login" class="overlay" hidden><div class="dialog">
+<h2 data-i18n="loginTitle">Sign in</h2><p class="muted" data-i18n="secureNote">Token required</p>
+<input id="tok" type="password" autocomplete="current-password" placeholder="token">
+<p class="muted" data-i18n="authHint">Enter the token</p>
+<div class="row"><span class="spacer"></span><button class="primary" id="loginBtn" data-i18n="signIn">Sign in</button></div>
+</div></div>
+<header>
+<div><h1>autoremotelogin <span class="badge">v3</span></h1><div class="muted" data-i18n="tagline">Config-driven automation</div></div>
+<div class="row">
+<label data-i18n="language">Language</label><select id="lang"></select>
+<select id="theme"><option value="dark">Dark</option><option value="light">Light</option></select>
+<button id="docsBtn" data-i18n="docs">Documentation</button>
+<button id="aboutBtn" data-i18n="about">About</button>
+<button id="logoutBtn" data-i18n="logout">Log out</button>
+</div></header>
+<div class="grid cards" id="cards"></div>
+<section class="card"><h2 data-i18n="hosts">Hosts</h2>
+<div class="row"><input id="newHost" placeholder="host"><input id="newProto" placeholder="vnc" size="8"><input id="newPort" placeholder="5900" size="7"><button id="addBtn" class="primary" data-i18n="addHost">Add host</button></div>
+<table><thead><tr><th data-i18n="hostCol">Host</th><th data-i18n="protocolCol">Protocol</th><th data-i18n="addressCol">Address</th><th data-i18n="actionsCol">Actions</th></tr></thead><tbody id="hostRows"></tbody></table>
+<h3 data-i18n="autologin">Auto login</h3>
+<div class="row"><input id="alHost" placeholder="host" size="14"><input id="alProto" placeholder="rdp" size="8"><input id="alUser" placeholder="user" size="12"><input id="alPass" type="password" placeholder="password" size="12"><input id="alPort" placeholder="port" size="6"><button id="alBtn" data-i18n="autologinBtn">Add and login</button></div>
+</section>
+<section class="card"><h2 data-i18n="live">Live screen and remote control</h2>
+<div class="row"><select id="screenhost"></select><button id="connectBtn" class="primary" data-i18n="connectScreen">Connect screen</button><button id="shotBtn" data-i18n="saveShot">Save screenshot</button><span id="fps" class="badge">-- FPS</span></div>
+<img id="screen" alt="screen" data-i18n-ph="streamError">
+<div class="row"><input id="keytext" size="36" data-i18n-ph="typeText" placeholder="Type text"><button id="keysBtn" data-i18n="sendKeys">Send keys</button><input id="keysym" size="16" placeholder="ff0d"><button id="keysymBtn" data-i18n="sendKey">Send key</button></div>
+</section>
+<section class="card"><h2 data-i18n="config">Config editor</h2>
+<div class="row"><select id="cfghost"></select><select id="cfgkey"></select><input id="cfgvalue" size="30" placeholder="value"><button id="cfgBtn" data-i18n="set">Set</button><button id="reloadBtn" data-i18n="reload">Reload config</button></div>
+<pre id="diff"></pre></section>
+<section class="card"><h2 data-i18n="screenshots">Screenshots</h2><div id="shots"></div>
+<h2 data-i18n="videos">Videos</h2><div id="videos"></div><video id="player" controls></video></section>
+<section class="card"><h2 data-i18n="logs">Logs</h2><pre id="logs"></pre></section>
+<div id="msg" class="badge" hidden></div>
 <script>
+const I18N=/*I18N*/;
+let lang=document.documentElement.lang||'en';
+const t=k=>(I18N[lang]&&I18N[lang][k])||I18N.en[k]||k;
+const $=id=>document.getElementById(id);
 const q=o=>Object.keys(o).map(k=>encodeURIComponent(k)+'='+encodeURIComponent(o[k])).join('&');
-async function api(p,o){o=o||{};let r=await fetch('/api/'+p+'?'+q(o));return r.text();}
-async function load(){
- document.getElementById('status').textContent=await api('status');
- let hs=JSON.parse(await api('hosts'));
- let t=document.getElementById('hosts');t.innerHTML='<tr><th>host</th><th>protocol</th><th>address</th><th>actions</th></tr>';
- let sl=document.getElementById('screenhost'),cl=document.getElementById('cfghost');
- sl.innerHTML='';cl.innerHTML='';
+function applyLang(){
+ document.documentElement.lang=lang;
+ document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t(e.dataset.i18n));
+ document.querySelectorAll('[data-i18n-ph]').forEach(e=>e.placeholder=t(e.dataset.i18nPh));
+ $('lang').value=lang;
+}
+async function api(p,o,method,body){
+ let url='/api/'+p+(o&&Object.keys(o).length?'?'+q(o):'');
+ let r=await fetch(url,{method:method||'GET',headers:body?{'Content-Type':'application/x-www-form-urlencoded'}:{},body:body});
+ if(r.status===401){$('login').hidden=false;throw new Error(t('authDenied'));}
+ if(!r.ok)throw new Error(await r.text());
+ return await r.text();
+}
+function toast(text){let m=$('msg');m.textContent=text;m.hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>m.hidden=true,3500);}
+function btn(label,fn,danger){let b=document.createElement('button');b.textContent=label;if(danger)b.className='danger';b.addEventListener('click',fn);return b;}
+async function loadStatus(){
+ try{let s=JSON.parse(await api('status'));
+  $('cards').innerHTML='<div class="card"><h3>'+t('status')+'</h3><div class="big ok">'+t('running')+'</div></div>'+
+  '<div class="card"><h3>'+t('uptime')+'</h3><div class="big">'+Math.floor(s.uptime/60)+'m</div></div>'+
+  '<div class="card"><h3>'+t('activeHosts')+'</h3><div class="big">'+s.hosts+'</div></div>'+
+  '<div class="card"><h3>'+t('sessions')+'</h3><div class="big">'+s.sessions+'</div></div>'+
+  '<div class="card"><h3>'+t('errors')+'</h3><div class="big '+(s.errors.length?'bad':'ok')+'">'+s.errors.length+'</div></div>'+
+  '<div class="card"><h3>'+t('fps')+'</h3><div class="big">'+s.fps+'</div></div>';
+ }catch(e){/* login overlay handles it */}
+}
+async function loadHosts(){
+ let hs=JSON.parse(await api('hosts'));let body=$('hostRows');body.innerHTML='';
+ let sl=$('screenhost'),cl=$('cfghost');let keepS=sl.value,keepC=cl.value;sl.innerHTML='';cl.innerHTML='';
+ if(!hs.length){let tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=4;td.textContent=t('noHosts');tr.appendChild(td);body.appendChild(tr);}
  hs.forEach(h=>{
-  t.insertAdjacentHTML('beforeend','<tr><td>'+h.name+'</td><td>'+h.protocol+'</td><td>'+h.host+':'+h.port+'</td><td>'+
-   '<button onclick="act(\'ping\',\''+h.name+'\')">ping</button>'+
-   '<button onclick="act(\'login\',\''+h.name+'\')">login</button>'+
-   '<button onclick="act(\'capture\',\''+h.name+'\')">record</button>'+
-   '<button onclick="act(\'screenshot\',\''+h.name+'\')">shot</button>'+
-   '<button onclick="act(\'remove\',\''+h.name+'\')">del</button></td></tr>');
+  let tr=document.createElement('tr');
+  [h.name,h.protocol,h.host+':'+h.port].forEach(v=>{let td=document.createElement('td');td.textContent=v;tr.appendChild(td);});
+  let td=document.createElement('td');
+  ['ping','login','capture','screenshot'].forEach(op=>td.appendChild(btn(t(op=== 'capture'?'record':op=== 'screenshot'?'shot':op),async()=>{try{toast(await api(op,{host:h.name}));}catch(e){toast(e.message);}})));
+  td.appendChild(btn(t('del'),async()=>{if(!confirm(t('confirmDelete')))return;toast(await api('host/remove',{},'POST',q({host:h.name})));load();},true));
+  body.appendChild(tr);
   let a=document.createElement('option');a.value=h.name;a.textContent=h.name;sl.appendChild(a);
   let b=document.createElement('option');b.value=h.name;b.textContent=h.name;cl.appendChild(b);
  });
- document.getElementById('diff').textContent=await api('config/diff');
- document.getElementById('logs').textContent=await api('logs',{lines:80});
- listFiles();
+ sl.value=keepS||(hs.length?hs[0].name:'');cl.value=keepC||(hs.length?hs[0].name:'');
 }
-async function act(op,host){let r=await api(op,{host:host});alert(r);load();}
-function screenHost(){return document.getElementById('screenhost').value;}
-function refreshScreen(){let i=document.getElementById('screen');i.src='/stream?host='+encodeURIComponent(screenHost());}
-document.getElementById('screenhost').addEventListener('change',refreshScreen);
-async function takeShot(){alert(await api('screenshot',{host:screenHost()}));listFiles();}
-async function clickScreen(e){let i=document.getElementById('screen');
+async function loadConfig(){
+ let specs=JSON.parse(await api('specs'));let sel=$('cfgkey');let keep=sel.value;sel.innerHTML='';
+ specs.forEach(s=>{let o=document.createElement('option');o.value=s.key;o.textContent=s.key+' - '+s.desc;sel.appendChild(o);});
+ sel.value=keep||'web_fps';
+ $('diff').textContent=await api('config/diff');
+}
+async function loadFiles(){
+ let s=JSON.parse(await api('files',{kind:'screenshot'}));let d=$('shots');d.innerHTML='';
+ s.forEach(f=>{let a=document.createElement('a');a.href='/file?path='+encodeURIComponent(f.path);let im=document.createElement('img');im.className='thumb';im.src=a.href;im.alt=f.name;a.appendChild(im);d.appendChild(a);});
+ if(!s.length)d.textContent=t('noFiles');
+ let v=JSON.parse(await api('files',{kind:'video'}));let e=$('videos');e.innerHTML='';
+ v.forEach(f=>e.appendChild(btn(f.name,()=>$('player').src='/file?path='+encodeURIComponent(f.path))));
+ if(!v.length)e.textContent=t('noFiles');
+}
+async function load(){
+ await loadStatus();await loadHosts();await loadConfig();await loadFiles();
+ try{$('logs').textContent=await api('logs',{lines:80});}catch(e){}
+}
+function connect(){let h=$('screenhost').value;if(!h)return;$('screen').src='/stream?host='+encodeURIComponent(h);$('fps').textContent=t('streamOn');}
+async function clickScreen(e){let i=$('screen');if(!i.naturalWidth)return;
  let x=Math.round(e.offsetX*i.naturalWidth/i.clientWidth),y=Math.round(e.offsetY*i.naturalHeight/i.clientHeight);
- let b=e.button===2?2:1;await api('click',{host:screenHost(),x:x,y:y,button:b});}
-async function sendKeys(){await api('key',{host:screenHost(),text:document.getElementById('keytext').value});}
-async function sendKeysym(){await api('key',{host:screenHost(),keysym:document.getElementById('keysym').value});}
-async function setConfig(){let host=document.getElementById('cfghost').value,key=document.getElementById('cfgkey').value,value=document.getElementById('cfgvalue').value;
- alert(await api('config/set',{host:host,key:key,value:value}));load();}
-async function listFiles(){let s=JSON.parse(await api('files',{kind:'screenshot'}));
- document.getElementById('shots').innerHTML=s.map(f=>'<a href="/file?path='+encodeURIComponent(f.path)+'">'+f.name+'</a> '+f.size+' ').join(' ');
- let v=JSON.parse(await api('files',{kind:'video'}));
- document.getElementById('videos').innerHTML=v.map(f=>'<button onclick="document.getElementById(\'player\').src=\'/file?path='+encodeURIComponent(f.path)+'\'">'+f.name+'</button> '+f.size+' ').join(' ');}
-load();
-</script></body></html>"#;
+ try{await api('click',{},'POST',q({host:$('screenhost').value,x:x,y:y,button:e.button===2?2:1}));}catch(err){toast(err.message);}}
+async function sendKeys(){try{toast(await api('key',{},'POST',q({host:$('screenhost').value,text:$('keytext').value})));}catch(e){toast(e.message);}}
+async function sendKeysym(){try{toast(await api('key',{},'POST',q({host:$('screenhost').value,keysym:$('keysym').value})));}catch(e){toast(e.message);}}
+async function doLogin(){let tok=$('tok').value;let r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'token='+encodeURIComponent(tok)});if(r.ok){$('login').hidden=true;load();}else{toast(t('authDenied'));}}
+$('lang').innerHTML=Object.keys(I18N).map(l=>'<option value="'+l+'">'+l.toUpperCase()+'</option>').join('');
+$('lang').addEventListener('change',e=>{lang=e.target.value;applyLang();load();});
+$('theme').addEventListener('change',e=>document.body.className=e.target.value==='light'?'light':'');
+$('loginBtn').addEventListener('click',doLogin);
+$('tok').addEventListener('keydown',e=>{if(e.key==='Enter')doLogin();});
+$('logoutBtn').addEventListener('click',async()=>{await fetch('/api/logout',{method:'POST'});$('login').hidden=false;});
+$('docsBtn').addEventListener('click',()=>window.open('https://github.com/diesel7044/autoremotelogin#readme','_blank'));
+$('aboutBtn').addEventListener('click',()=>alert('autoremotelogin v3 - '+t('helpText')));
+$('addBtn').addEventListener('click',async()=>{let h=$('newHost').value;if(!h)return;let o={host:h};if($('newProto').value)o.protocol=$('newProto').value;if($('newPort').value)o.port=$('newPort').value;try{toast(await api('host/add',{},'POST',q(o)));load();}catch(e){toast(e.message);}});
+$('alBtn').addEventListener('click',async()=>{let o={host:$('alHost').value,protocol:$('alProto').value,user:$('alUser').value,port:$('alPort').value};let body=q(o)+'&pass='+encodeURIComponent($('alPass').value);try{toast(await api('autologin',{},'POST',body));load();}catch(e){toast(e.message);}});
+$('connectBtn').addEventListener('click',connect);
+$('screenhost').addEventListener('change',connect);
+$('shotBtn').addEventListener('click',async()=>{try{toast(await api('screenshot',{host:$('screenhost').value}));loadFiles();}catch(e){toast(e.message);}});
+$('keysBtn').addEventListener('click',sendKeys);
+$('keysymBtn').addEventListener('click',sendKeysym);
+$('screen').addEventListener('click',clickScreen);
+$('screen').addEventListener('contextmenu',e=>e.preventDefault());
+$('cfgBtn').addEventListener('click',async()=>{try{toast(await api('config/set',{},'POST',q({host:$('cfghost').value,key:$('cfgkey').value,value:$('cfgvalue').value})));load();}catch(e){toast(e.message);}});
+$('reloadBtn').addEventListener('click',async()=>{try{toast(await api('reload',{},'POST','op=reload'));load();}catch(e){toast(e.message);}});
+applyLang();load();setInterval(loadStatus,5000);
+</script></body></html>
+"#;
 
 struct WebState {
     cfg: Arc<Mutex<Config>>,
     errors: Arc<Mutex<Vec<String>>>,
     start: Instant,
-    sessions: Mutex<HashMap<String, Arc<Mutex<VncSession>>>>,
+    sessions: Mutex<HashMap<String, (Arc<Mutex<VncSession>>, Instant)>>,
+    creating: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    streams: Mutex<HashMap<String, usize>>,
+    token: Mutex<String>,
+    require_auth: bool,
 }
 
 fn url_dec(s: &str) -> String {
@@ -2094,6 +2479,15 @@ fn url_dec(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn url_enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' { out.push(b as char); }
+        else { out.push_str(&format!("%{:02X}", b)); }
+    }
+    out
+}
+
 fn parse_query(q: &str) -> HashMap<String, String> {
     let mut m = HashMap::new();
     for p in q.split('&') {
@@ -2104,22 +2498,101 @@ fn parse_query(q: &str) -> HashMap<String, String> {
 
 fn qget(q: &HashMap<String, String>, k: &str) -> String { q.get(k).cloned().unwrap_or_default() }
 
+fn secret_key(k: &str) -> bool {
+    k.contains("password") || k.contains("token") || k.contains("secret") || k == "rdp_gateway_pass"
+}
+
 fn http_reply(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
-    let h = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", status, ctype, body.len());
+    http_reply_ex(s, status, ctype, body, "");
+}
+
+fn http_reply_ex(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8], extra: &str) {
+    let h = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n{}\r\n", status, ctype, body.len(), extra);
     let _ = s.write_all(h.as_bytes()); let _ = s.write_all(body);
+}
+
+fn header_value(head: &str, name: &str) -> String {
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) { return v.trim().to_string(); }
+        }
+    }
+    String::new()
+}
+
+fn random_token() -> String {
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let mut b = [0u8; 24];
+        if f.read_exact(&mut b).is_ok() { return b.iter().map(|x| format!("{:02x}", x)).collect(); }
+    }
+    format!("{:016x}{:016x}", secure_random_u64(), secure_random_u64())
+}
+
+fn web_token(state: &WebState) -> String {
+    let configured = { state.cfg.lock().unwrap().get(None, "web_token") };
+    if configured.is_empty() { state.token.lock().unwrap().clone() } else { configured }
+}
+
+fn token_eq(a: &str, b: &str) -> bool {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    if x.len() != y.len() { return false; }
+    let mut diff = 0u8;
+    for i in 0..x.len() { diff |= x[i] ^ y[i]; }
+    diff == 0
+}
+
+fn web_authorized(state: &WebState, head: &str, _q: &HashMap<String, String>) -> bool {
+    if !state.require_auth { return true; }
+    let tok = web_token(state);
+    if tok.is_empty() { return false; }
+    // Never accept the token in a URL: query strings leak into history and logs.
+    let auth = header_value(head, "authorization");
+    if let Some(v) = auth.strip_prefix("Bearer ") { if token_eq(v.trim(), &tok) { return true; } }
+    for part in header_value(head, "cookie").split(';') {
+        if let Some(v) = part.trim().strip_prefix("arl_token=") { if token_eq(v, &tok) { return true; } }
+    }
+    false
+}
+
+fn login_page() -> String {
+    web_html("en")
 }
 
 fn jarr(items: Vec<String>) -> String { format!("[{}]", items.join(",")) }
 
-fn web_session(state: &WebState, name: &str) -> R<Arc<Mutex<VncSession>>> {
-    let existing = { state.sessions.lock().unwrap().get(name).cloned() };
-    if let Some(v) = existing { return Ok(v); }
+fn host_creation_lock(state: &WebState, name: &str) -> Arc<Mutex<()>> {
+    let mut map = state.creating.lock().unwrap();
+    map.entry(name.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
+
+fn fresh_session(state: &WebState, name: &str) -> R<VncSession> {
     let c = state.cfg.lock().unwrap().clone();
     let h = c.host(name).ok_or_else(|| AppError::new("E_CONFIG_PARSE", format!("unknown host {}", name)))?.clone();
-    let sess = VncSession::new(&c, &h)?;
+    VncSession::new(&c, &h)
+}
+
+fn web_session(state: &WebState, name: &str) -> R<Arc<Mutex<VncSession>>> {
+    // Per-host lock: two requests for the same host cannot open duplicate VNC
+    // sessions, while a slow host never blocks a different one.
+    let guard = host_creation_lock(state, name);
+    let _creating = guard.lock().unwrap();
+    {
+        let mut map = state.sessions.lock().unwrap();
+        if let Some(entry) = map.get_mut(name) {
+            entry.1 = Instant::now();
+            return Ok(entry.0.clone());
+        }
+    }
+    let sess = fresh_session(state, name)?;
     let v = Arc::new(Mutex::new(sess));
-    state.sessions.lock().unwrap().insert(name.to_string(), v.clone());
+    state.sessions.lock().unwrap().insert(name.to_string(), (v.clone(), Instant::now()));
     Ok(v)
+}
+
+fn sweep_sessions(state: &WebState) {
+    let streams = state.streams.lock().unwrap();
+    let mut map = state.sessions.lock().unwrap();
+    map.retain(|name, (_, used)| streams.contains_key(name) || used.elapsed() < Duration::from_secs(300));
 }
 
 fn jpeg_from_fb(w: u16, h: u16, fb: &[u8], ffmpeg: &str) -> R<Vec<u8>> {
@@ -2137,7 +2610,7 @@ fn jpeg_from_fb(w: u16, h: u16, fb: &[u8], ffmpeg: &str) -> R<Vec<u8>> {
     Ok(out)
 }
 
-fn mjpeg_reader<R: Read + Send + 'static>(mut r: R, tx: mpsc::Sender<Vec<u8>>) {
+fn mjpeg_reader<R: Read + Send + 'static>(mut r: R, tx: mpsc::SyncSender<Vec<u8>>) {
     let mut buf = Vec::new(); let mut tmp = [0u8; 16384];
     loop {
         let n = match r.read(&mut tmp) { Ok(0) => break, Ok(n) => n, Err(_) => break };
@@ -2147,51 +2620,110 @@ fn mjpeg_reader<R: Read + Send + 'static>(mut r: R, tx: mpsc::Sender<Vec<u8>>) {
             if soi > 0 { buf.drain(..soi); }
             let eoi = match buf.windows(2).position(|w| w == [0xff, 0xd9]) { Some(x) => x + 2, None => break };
             let frame = buf[..eoi].to_vec();
-            if tx.send(frame).is_err() { return; }
             buf.drain(..eoi);
+            // Live video: drop stale frames instead of letting the queue lag.
+            let _ = tx.try_send(frame);
         }
         if buf.len() > 4 * 1024 * 1024 { buf.clear(); }
     }
 }
 
-fn web_stream(s: &mut TcpStream, state: &Arc<WebState>, name: &str, c: &Config) -> R<()> {
-    let sess = web_session(state, name)?;
-    let (w, h) = { let g = sess.lock().unwrap(); g.size() };
-    let fps = c.num(None, "web_fps").max(24).min(60);
+fn spawn_encoder(ffmpeg: &str, w: u16, h: u16, fps: u64) -> R<(Child, ChildStdin, mpsc::Receiver<Vec<u8>>)> {
     let dim = format!("{}x{}", w, h);
-    let mut child = Command::new(c.get(None, "ffmpeg_path"))
+    let mut child = Command::new(ffmpeg)
         .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &dim,
                "-r", &fps.to_string(), "-i", "-", "-c:v", "mjpeg", "-q:v", "5", "-f", "mjpeg", "-"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
         .map_err(|e| AppError::new("E_FFMPEG", format!("spawn ffmpeg: {}", e)))?;
-    let mut stdin = child.stdin.take().ok_or_else(|| AppError::new("E_FFMPEG", "no stdin"))?;
+    let stdin = child.stdin.take().ok_or_else(|| AppError::new("E_FFMPEG", "no stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| AppError::new("E_FFMPEG", "no stdout"))?;
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(4);
     thread::spawn(move || mjpeg_reader(stdout, tx));
+    Ok((child, stdin, rx))
+}
+
+fn release_stream(state: &WebState, name: &str, sess: Option<&Arc<Mutex<VncSession>>>) {
+    let mut streams = state.streams.lock().unwrap();
+    let last = match streams.get_mut(name) {
+        Some(n) => { *n = n.saturating_sub(1); *n == 0 }
+        None => false,
+    };
+    if !last { return; }
+    streams.remove(name);
+    if let Some(sess) = sess {
+        let mut map = state.sessions.lock().unwrap();
+        if map.get(name).map(|e| Arc::ptr_eq(&e.0, sess)).unwrap_or(false) { map.remove(name); }
+    }
+}
+
+fn web_stream(s: &mut TcpStream, state: &Arc<WebState>, name: &str, c: &Config) -> R<()> {
+    let sess = web_session(state, name)?;
+    {
+        let mut streams = state.streams.lock().unwrap();
+        let n = streams.entry(name.to_string()).or_insert(0);
+        if *n > 0 { return Err(AppError::new("E_WEB_BIND", "a live stream for this host is already running")); }
+        *n = 1;
+    }
+    let fps = c.num(None, "web_fps").max(24).min(60);
+    let ffmpeg = c.get(None, "ffmpeg_path");
+    let (w0, h0) = { let g = sess.lock().unwrap(); g.size() };
+    let (mut child, stdin0, mut rx) = spawn_encoder(&ffmpeg, w0, h0, fps)?;
+    let mut stdin = Some(stdin0);
+    let mut w = w0; let mut h = h0;
     let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
     s.write_all(header.as_bytes()).map_err(|e| AppError::new("E_WEB_BIND", format!("write header: {}", e)))?;
     let frame_delay = Duration::from_nanos(1_000_000_000 / fps);
+    let mut last_hash = u64::MAX;
+    let mut last_send = Instant::now();
     let result = loop {
         let t = Instant::now();
-        {
+        let mut broken = false;
+        // Hold the session lock only for protocol work and a frame copy.
+        // ffmpeg writes and hashing happen outside so input is never starved.
+        let (cw, ch, hash, frame) = {
             let mut g = sess.lock().unwrap();
-            if g.pump(frame_delay.min(Duration::from_millis(5))).is_err() { break Err(AppError::new("E_PROTO_HANDSHAKE", "vnc stream failed")); }
-            if stdin.write_all(g.frame()).is_err() { break Ok(()); }
+            if g.pump(frame_delay.min(Duration::from_millis(5))).is_err() { broken = true; }
+            let (cw, ch) = g.size();
+            if broken { (cw, ch, last_hash, Vec::new()) }
+            else {
+                let hash = fnv(g.frame());
+                let changed = hash != last_hash || last_send.elapsed() >= Duration::from_secs(2);
+                let frame = if changed { g.frame().to_vec() } else { Vec::new() };
+                (cw, ch, hash, frame)
+            }
+        };
+        if !broken {
+            if (cw, ch) != (w, h) {
+                // The encoder is bound to one size: restart it on resize.
+                drop(stdin.take());
+                let _ = child.kill(); let _ = child.wait();
+                match spawn_encoder(&ffmpeg, cw, ch, fps) {
+                    Ok((nc, ns, nr)) => { child = nc; stdin = Some(ns); rx = nr; w = cw; h = ch; last_hash = u64::MAX; }
+                    Err(e) => break Err(e),
+                }
+            }
+            if !frame.is_empty() {
+                if let Some(s) = stdin.as_mut() {
+                    if s.write_all(&frame).is_err() { broken = true; }
+                }
+                last_hash = hash; last_send = Instant::now();
+            }
         }
+        if broken { break Err(AppError::new("E_PROTO_HANDSHAKE", "vnc stream failed")); }
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(jpg) => {
                 let part = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpg.len());
                 if s.write_all(part.as_bytes()).is_err() || s.write_all(&jpg).is_err() { break Ok(()); }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => break Err(AppError::new("E_FFMPEG", "mjpeg reader stopped")),
+            Err(_) => { break Err(AppError::new("E_FFMPEG", "mjpeg reader stopped")); },
         }
         let left = frame_delay.checked_sub(t.elapsed()).unwrap_or_default();
         if !left.is_zero() { thread::sleep(left); }
     };
-    drop(stdin);
+    drop(stdin.take());
     let _ = child.kill(); let _ = child.wait();
-    state.sessions.lock().unwrap().remove(name);
+    release_stream(state, name, Some(&sess));
     result
 }
 
@@ -2231,6 +2763,7 @@ fn list_json_files(dir: &Path, suffix: &str) -> String {
 }
 
 fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
+    sweep_sessions(&state);
     let mut buf = Vec::new(); let mut tmp = [0u8; 1024];
     loop {
         match s.read(&mut tmp) {
@@ -2242,24 +2775,90 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
             Err(_) => return,
         }
     }
-    let head = String::from_utf8_lossy(&buf);
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..end]).to_string();
     let line = head.lines().next().unwrap_or("");
     let mut parts = line.split_whitespace();
-    let _method = parts.next().unwrap_or("GET");
+    let method = parts.next().unwrap_or("GET").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let (path, query) = match target.split_once('?') { Some((p, q)) => (p.to_string(), q.to_string()), None => (target, String::new()) };
-    let q = parse_query(&query);
+    let mut q = parse_query(&query);
+    let mut body_buf = buf[end..].to_vec();
+    let clen = header_value(&head, "content-length").parse::<usize>().unwrap_or(0).min(65536);
+    while body_buf.len() < clen {
+        let mut t = [0u8; 4096];
+        match s.read(&mut t) { Ok(0) => break, Ok(n) => body_buf.extend_from_slice(&t[..n]), Err(_) => break }
+    }
+    let post = parse_query(&String::from_utf8_lossy(&body_buf));
     let c = { state.cfg.lock().unwrap().clone() };
 
-    if path == "/" || path == "/index.html" { http_reply(&mut s, "200 OK", "text/html; charset=utf-8", WEB_HTML.as_bytes()); return; }
+    if method == "POST" {
+        let origin = header_value(&head, "origin");
+        let host = header_value(&head, "host");
+        let origin_host = origin.split_once("://").map(|x| x.1).unwrap_or(origin.as_str());
+        if !origin.is_empty() && (host.is_empty() || !origin_host.eq_ignore_ascii_case(&host)) {
+            http_reply(&mut s, "403 Forbidden", "text/plain", b"cross-origin request rejected");
+            return;
+        }
+    }
+
+    if path == "/api/login" && method == "POST" {
+        let tok = qget(&post, "token");
+        let valid = token_eq(&web_token(&state), &tok);
+        if valid && tok.chars().all(|x| x.is_ascii_alphanumeric() || x == '-' || x == '_') {
+            let cookie = format!("Set-Cookie: arl_token={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800\r\n", tok);
+            http_reply_ex(&mut s, "200 OK", "application/json", b"{\"status\":\"ok\"}", &cookie);
+        } else {
+            http_reply(&mut s, "401 Unauthorized", "application/json", b"{\"error_code\":\"E_WEB_AUTH\",\"message\":\"access denied\"}");
+        }
+        return;
+    }
+    if path == "/api/logout" && method == "POST" {
+        let cookie = "Set-Cookie: arl_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0\r\n";
+        http_reply_ex(&mut s, "200 OK", "application/json", b"{\"status\":\"ok\"}", cookie);
+        return;
+    }
+    if path == "/login" {
+        let page = login_page();
+        http_reply(&mut s, "200 OK", "text/html; charset=utf-8", page.as_bytes());
+        return;
+    }
+    if !web_authorized(&state, &head, &q) {
+        if path == "/" || path == "/index.html" {
+            let page = login_page();
+            http_reply(&mut s, "200 OK", "text/html; charset=utf-8", page.as_bytes());
+        } else {
+            http_reply(&mut s, "401 Unauthorized", "application/json", b"{\"error_code\":\"E_WEB_AUTH\",\"message\":\"access denied\"}");
+        }
+        return;
+    }
+
+    // Mutating endpoints take their arguments from the POST body; query values
+    // are kept only for read-only endpoints and simple task triggers.
+    for (k, v) in &post { q.insert(k.clone(), v.clone()); }
+
+    let mutating = matches!(path.as_str(),
+        "/api/config/set" | "/api/host/add" | "/api/host/remove" | "/api/host/enable" |
+        "/api/autologin" | "/api/reload" | "/api/click" | "/api/key");
+    if mutating && method != "POST" {
+        http_reply(&mut s, "405 Method Not Allowed", "text/plain", b"POST required");
+        return;
+    }
+
+    if path == "/" || path == "/index.html" {
+        let page = web_html(&c.get(None, "web_language"));
+        http_reply(&mut s, "200 OK", "text/html; charset=utf-8", page.as_bytes());
+        return;
+    }
 
     if path == "/shot" {
         let name = qget(&q, "host");
-        match web_session(&state, &name).and_then(|v| {
-            let mut sess = v.lock().unwrap();
+        // A screenshot is one-off: no session is left in the shared map.
+        match fresh_session(&state, &name).and_then(|mut sess| {
             sess.pump(Duration::from_millis(20))?;
             let (w, h) = sess.size();
-            jpeg_from_fb(w, h, sess.frame(), &c.get(None, "ffmpeg_path"))
+            let frame = sess.frame().to_vec();
+            jpeg_from_fb(w, h, &frame, &c.get(None, "ffmpeg_path"))
         }) {
             Ok(jpg) => http_reply(&mut s, "200 OK", "image/jpeg", &jpg),
             Err(e) => http_reply(&mut s, "500 Internal Server Error", "text/plain", e.msg.as_bytes()),
@@ -2292,9 +2891,10 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
         let body = match op {
             "status" => {
                 let errs: Vec<String> = { state.errors.lock().unwrap().clone() };
-                format!("{{\"status\":\"ok\",\"version\":\"{}\",\"uptime\":{},\"hosts\":{},\"sessions\":{},\"web_port\":{},\"errors\":{}}}",
+                format!("{{\"status\":\"ok\",\"version\":\"{}\",\"uptime\":{},\"hosts\":{},\"sessions\":{},\"web_port\":{},\"fps\":{},\"errors\":{}}}",
                     VERSION, state.start.elapsed().as_secs(), c.hosts.len(), state.sessions.lock().unwrap().len(),
-                    c.num(None, "web_port"), jarr(errs.iter().map(|e| format!("\"{}\"", esc(e))).collect()))
+                    c.num(None, "web_port"), c.num(None, "web_fps").max(24).min(60),
+                    jarr(errs.iter().map(|e| format!("\"{}\"", esc(e))).collect()))
             }
             "hosts" => jarr(c.hosts.iter().map(|h| format!("{{\"name\":\"{}\",\"protocol\":\"{}\",\"host\":\"{}\",\"port\":\"{}\",\"enabled\":{}}}",
                 esc(&h.name), esc(&c.get(Some(h), "protocol")), esc(&c.get(Some(h), "host")),
@@ -2303,15 +2903,31 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
                 "http","https","redfish","ipmi","ldap","ftp","smtp","imap","pop3","winrm","snmp","telnet","serial",
                 "mqtt","redis","postgres","mysql","docker","kubectl","exec","local","xrdp","ftps","ldaps",
                 "imaps","pop3s","smtps","webdav","smb","ipmi","nx","ssm","gcloud","tsh","mosh"].iter().map(|x| format!("\"{}\"", x)).collect()),
+            "specs" => jarr(SPECS.iter().map(|(k, _, d)| format!("{{\"key\":\"{}\",\"desc\":\"{}\"}}", esc(k), esc(d))).collect()),
+            "i18n" => I18N_JSON.to_string(),
+            "reload" => {
+                match load_config(&c.path) {
+                    Ok(n) => { *state.cfg.lock().unwrap() = n; "{\"status\":\"reloaded\"}".into() }
+                    Err(e) => e.json(),
+                }
+            }
             "errors" => jarr(errors_json().into_iter().map(|x| format!("\"{}\"", x)).collect()),
             "config/diff" => {
                 let mut rows = Vec::new();
-                for h in &c.hosts { for (k, v, _) in SPECS { let eff = c.get(Some(h), k); if eff != *v { rows.push(format!("{}:{} = {} (default {})", h.name, k, eff, v)); } } }
+                for h in &c.hosts { for (k, v, _) in SPECS {
+                    let eff = c.get(Some(h), k);
+                    if eff != *v {
+                        let shown = if secret_key(k) && !eff.is_empty() { "[REDACTED]" } else { eff.as_str() };
+                        rows.push(format!("{}:{} = {} (default {})", h.name, k, shown, v));
+                    }
+                } }
                 jarr(rows.iter().map(|x| format!("\"{}\"", esc(x))).collect())
             }
             "config/get" => {
                 let name = qget(&q, "host"); let key = qget(&q, "key");
-                let h = c.host(&name); format!("{{\"value\":\"{}\"}}", esc(&c.get(h, &key)))
+                let h = c.host(&name); let val = c.get(h, &key);
+                let shown = if secret_key(&key) && !val.is_empty() { "[REDACTED]" } else { val.as_str() };
+                format!("{{\"value\":\"{}\"}}", esc(shown))
             }
             "config/set" => {
                 let name = qget(&q, "host"); let key = qget(&q, "key"); let value = qget(&q, "value");
@@ -2333,13 +2949,13 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
             }
             "host/remove" => {
                 let name = qget(&q, "host");
-                let lock = match ConfigLock::acquire(&c.path, 10) { Ok(x) => x, Err(e) => { http_reply(&mut s,"500 Internal Server Error","text/plain",e.msg.as_bytes()); return; } };
-                let text = fs::read_to_string(&c.path).unwrap_or_default();
-                let mut out = Vec::new(); let mut skip = false;
-                for l in text.lines() { let t = l.trim(); if t.starts_with('[') && t.ends_with(']') { skip = t == format!("[host \"{}\"]", name); } if !skip { out.push(l.to_string()); } }
-                let _ = fs::write(&c.path, out.join("\n") + "\n"); drop(lock);
-                if let Ok(n) = load_config(&c.path) { *state.cfg.lock().unwrap() = n; }
-                format!("{{\"status\":\"removed\",\"host\":\"{}\"}}", esc(&name))
+                match config_remove_host(&c.path, &name) {
+                    Ok(()) => {
+                        if let Ok(n) = load_config(&c.path) { *state.cfg.lock().unwrap() = n; }
+                        format!("{{\"status\":\"removed\",\"host\":\"{}\"}}", esc(&name))
+                    }
+                    Err(e) => e.json(),
+                }
             }
             "host/enable" => {
                 let name = qget(&q, "host"); let val = qget(&q, "value");
@@ -2349,15 +2965,17 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
                 }
             }
             "ping" | "login" | "capture" | "screenshot" | "repair" | "autologin" | "discover" => {
-                let name = qget(&q, "host");
+                let mut name = qget(&q, "host");
+                if name.is_empty() { name = qget(&post, "host"); }
                 match op {
-                    "discover" => jarr(resolve_addresses(&name).iter().map(|(m,a)| format!("{{\"method\":\"{}\",\"address\":\"{}\"}}", esc(m), esc(a))).collect()),
+                    "discover" => jarr(resolve_addresses(&c, &name).iter().map(|(m,a)| format!("{{\"method\":\"{}\",\"address\":\"{}\"}}", esc(m), esc(a))).collect()),
                     "repair" => match repair(&c, &name) { Ok(_) => "{\"status\":\"repaired\"}".into(), Err(e) => e.json() },
                     "autologin" => {
-                        let proto = qget(&q, "protocol"); let user = qget(&q, "user"); let pass = qget(&q, "pass");
-                        let port = qget(&q, "port"); let path = c.path.clone();
+                        // Password travels in the POST body, never in the URL.
+                        let proto = qget(&post, "protocol"); let user = qget(&post, "user"); let pass = qget(&post, "pass");
+                        let port = qget(&post, "port"); let path = c.path.clone();
                         thread::spawn(move || { let mut a = vec![name, proto, user, pass]; if !port.is_empty() { a.push(port); } let _ = autologin(&path, &a, false, false); });
-                        "{\"status\":\"autologin started; password in query is visible in logs\"}".into()
+                        "{\"status\":\"autologin started\"}".into()
                     }
                     _ => {
                         let cc = c.clone(); let target = name.clone(); let op_owned = op.to_string();
@@ -2376,6 +2994,10 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
                 let x = qget(&q, "x").parse::<u16>().unwrap_or(0);
                 let y = qget(&q, "y").parse::<u16>().unwrap_or(0);
                 let b = qget(&q, "button").parse::<u8>().unwrap_or(1);
+                if b == 0 || b > 8 || (b & (b - 1)) != 0 {
+                    http_reply(&mut s, "400 Bad Request", "text/plain", b"button must be 1, 2, 4 or 8");
+                    return;
+                }
                 match web_session(&state, &name) {
                     Ok(v) => { let mut g = v.lock().unwrap(); match vnc_pointer(&mut g.v, x, y, b).and_then(|_| vnc_pointer(&mut g.v, x, y, 0)) { Ok(_) => "{\"status\":\"click sent\"}".into(), Err(e) => e.json() } }
                     Err(e) => e.json(),
@@ -2385,9 +3007,11 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
                 let name = qget(&q, "host");
                 let text = qget(&q, "text");
                 let ks = qget(&q, "keysym");
-                let mut syms: Vec<u32> = if ks.is_empty() { text.chars().map(|c| c as u32).collect() }
-                    else { u32::from_str_radix(&ks, 16).ok().into_iter().collect() };
-                if ks == "ff0d" || text.contains('\n') { syms.push(0xff0d); }
+                let mut syms: Vec<u32> = if ks.is_empty() {
+                    text.chars().map(|c| if (c as u32) < 0x100 { c as u32 } else { 0x0100_0000 | (c as u32) }).collect()
+                } else { u32::from_str_radix(&ks, 16).ok().into_iter().collect() };
+                if syms.is_empty() { http_reply(&mut s, "400 Bad Request", "text/plain", b"no keysym to send"); return; }
+                if text.contains('\n') && !syms.contains(&0xff0d) { syms.push(0xff0d); }
                 match web_session(&state, &name) {
                     Ok(v) => { let mut g = v.lock().unwrap(); let mut r = Ok(()); for k in syms { r = vnc_key(&mut g.v, k, 1).and_then(|_| vnc_key(&mut g.v, k, 0)); if r.is_err() { break; } } match r { Ok(_) => "{\"status\":\"keys sent\"}".into(), Err(e) => e.json() } }
                     Err(e) => e.json(),
@@ -2400,16 +3024,22 @@ fn web_handle(mut s: TcpStream, state: Arc<WebState>) {
                 list_json_files(&dir, suffix)
             }
             "logs" => {
-                let n = qget(&q, "lines").parse::<usize>().unwrap_or(50);
+                let n = qget(&q, "lines").parse::<usize>().unwrap_or(50).min(1000);
                 let p = PathBuf::from(c.get(None, "log_dir")).join(c.get(None, "log_file"));
-                let all = fs::read_to_string(p).unwrap_or_default();
+                let mut all = fs::read_to_string(p).unwrap_or_default();
+                let tok = web_token(&state);
+                if !tok.is_empty() { all = all.replace(&tok, "[REDACTED]"); }
+                for h in &c.hosts {
+                    let pw = c.get(Some(h), "password");
+                    if !pw.is_empty() { all = all.replace(&pw, "[REDACTED]"); }
+                }
                 let lines: Vec<&str> = all.lines().collect();
                 let start = lines.len().saturating_sub(n);
                 jarr(lines[start..].iter().map(|l| format!("\"{}\"", esc(l))).collect())
             }
             _ => "{\"error\":\"unknown api\"}".into(),
         };
-        let status = if body.contains("\"error_code\"") { "500 Internal Server Error" } else { "200 OK" };
+        let status = if body.starts_with("{\"error_code\"") { "500 Internal Server Error" } else { "200 OK" };
         http_reply(&mut s, status, "application/json", body.as_bytes());
         return;
     }
@@ -2420,7 +3050,8 @@ fn web_save_shot(c: &Config, h: &Host) -> R<()> {
     let mut sess = VncSession::new(c, h)?;
     sess.pump(Duration::from_millis(20))?;
     let (w, hgt) = sess.size();
-    let jpg = jpeg_from_fb(w, hgt, sess.frame(), &c.get(None, "ffmpeg_path"))?;
+    let frame = sess.frame().to_vec();
+    let jpg = jpeg_from_fb(w, hgt, &frame, &c.get(None, "ffmpeg_path"))?;
     let dir = PathBuf::from(c.get(Some(h), "capture_path")); fs::create_dir_all(&dir).ok();
     let p = dir.join(format!("screenshot_{}_{}.jpg", safe_name(&h.name), now_secs()));
     fs::write(&p, &jpg).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?;
@@ -2435,9 +3066,35 @@ fn errors_json() -> Vec<String> {
 
 fn web_start(c: &Config, shared: Arc<Mutex<Config>>, errors: Arc<Mutex<Vec<String>>>, start: Instant) -> R<()> {
     let bind = c.get(None, "web_bind"); let port = c.num(None, "web_port") as u16;
+    let local = bind == "127.0.0.1" || bind == "localhost" || bind == "::1";
+    let require_auth = c.flag(None, "web_auth");
+    if !require_auth && !local && !c.flag(None, "web_insecure") {
+        return Err(AppError::new("E_WEB_BIND", "web_auth=false on a non-loopback bind; set web_insecure=true only on an isolated trusted network"));
+    }
+    let configured = c.get(None, "web_token");
+    let generated = configured.is_empty();
+    let token = if generated { random_token() } else { configured };
+    if require_auth {
+        if generated {
+            // Persist the generated secret so a restart does not invalidate it.
+            if let Err(e) = config_set_key(&c.path, None, "web_token", &token, false) {
+                eprintln!("warning: could not persist web token: {}", e.msg);
+            }
+        }
+        let shown = if bind == "0.0.0.0" { "HOST" } else { bind.as_str() };
+        // Printed once to the operator, never written to the readable log.
+        println!("web ui: http://{}:{}/ token: {}", shown, port, token);
+        eprintln!("web ui token saved to the 0600 config; keep it private");
+    } else {
+        eprintln!("warning: web auth is disabled on {}; anyone who can reach this port can control the host", bind);
+    }
     let listener = TcpListener::bind((bind.as_str(), port))
         .map_err(|e| AppError::new("E_WEB_BIND", format!("{}:{}: {}", bind, port, e)))?;
-    let state = Arc::new(WebState { cfg: shared, errors, start, sessions: Mutex::new(HashMap::new()) });
+    let state = Arc::new(WebState {
+        cfg: shared, errors, start,
+        sessions: Mutex::new(HashMap::new()), creating: Mutex::new(HashMap::new()),
+        streams: Mutex::new(HashMap::new()), token: Mutex::new(token), require_auth,
+    });
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let st = state.clone();
@@ -2451,6 +3108,43 @@ fn web_start(c: &Config, shared: Arc<Mutex<Config>>, errors: Arc<Mutex<Vec<Strin
 
 struct HostState { last_up: Option<Instant>, pending: Option<Instant>, fails: u64, quarantined: bool }
 
+fn push_error(errors: &Arc<Mutex<Vec<String>>>, item: String) {
+    let mut e = errors.lock().unwrap();
+    e.push(item);
+    if e.len() > 200 { let n = e.len() - 200; e.drain(..n); }
+}
+
+fn active_hours_ok(c: &Config) -> bool {
+    let rule = c.get(None, "active_hours");
+    if rule.is_empty() || rule == "00:00-23:59" { return true; }
+    let (from, to) = match rule.split_once('-') { Some(x) => x, None => return true };
+    let parse = |s: &str| -> Option<u32> {
+        let (h, m) = s.trim().split_once(':')?;
+        Some(h.parse::<u32>().ok()? * 60 + m.parse::<u32>().ok()?)
+    };
+    let (a, b) = match (parse(from), parse(to)) { (Some(a), Some(b)) => (a, b), _ => return true };
+    let mins = if c.get(None, "timezone") == "local" {
+        Command::new("date").arg("+%H%M").output().ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+            .map(|v| (v / 100) * 60 + v % 100).unwrap_or(0)
+    } else {
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() % 86400;
+        (secs / 60) as u32
+    };
+    if a <= b { mins >= a && mins <= b } else { mins >= a || mins <= b }
+}
+
+fn notify_failure(c: &Config, host: &str, code: &str) {
+    let url = c.get(None, "notify_webhook");
+    if url.is_empty() { return; }
+    let body = format!("{{\"host\":\"{}\",\"code\":\"{}\"}}", esc(host), esc(code));
+    thread::spawn(move || {
+        let _ = Command::new("curl").args(["-sS", "--max-time", "5", "-X", "POST", "-H",
+            "Content-Type: application/json", "-d", &body, &url])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status();
+    });
+}
+
 fn service_run(c: &Config, logger: &Logger, progress: bool) -> R<()> {
     let mut cfg = c.clone();
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2459,6 +3153,9 @@ fn service_run(c: &Config, logger: &Logger, progress: bool) -> R<()> {
     if cfg.flag(None, "web_enabled") {
         web_start(&cfg, shared_cfg.clone(), errors.clone(), start)?;
     }
+    // Tasks run sequentially in this loop, so concurrency is always 1 and
+    // never exceeds max_parallel. A zero value is a configuration mistake.
+    if cfg.num(None, "max_parallel") == 0 { logger.log("warn", "E_CONFIG_PARSE", "", "max_parallel=0 ignored; using 1"); }
     let mut states: BTreeMap<String, HostState> = BTreeMap::new();
     for h in &cfg.hosts { states.insert(h.name.clone(), HostState { last_up: None, pending: None, fails: 0, quarantined: false }); }
     let mut last_ping = Instant::now() - Duration::from_secs(86400);
@@ -2502,7 +3199,8 @@ fn service_run(c: &Config, logger: &Logger, progress: bool) -> R<()> {
                         st.last_up = None; st.pending = None; st.fails += 1;
                         logger.log("warn", e.code, &h.name, &e.msg);
                         if st.fails >= cfg.num(Some(&h), "quarantine_after") { st.quarantined = true; }
-                        errors.lock().unwrap().push(format!("{}:{}", h.name, e.code));
+                        notify_failure(&cfg, &h.name, e.code);
+                        push_error(&errors, format!("{}:{}", h.name, e.code));
                     }
                 }
             }
@@ -2515,14 +3213,15 @@ fn service_run(c: &Config, logger: &Logger, progress: bool) -> R<()> {
                 else if st.pending.map(|p| Instant::now() >= p).unwrap_or(false) { st.pending = None; true }
                 else { schedule_due(&cfg.get(Some(&h), "schedule"), now_secs()) }
             };
-            if do_login_now {
+            if do_login_now && active_hours_ok(&cfg) {
                 let mut ok = false;
                 for i in 0..cfg.num(Some(&h), "retries").max(1) {
                     match do_login(&cfg, &h, progress) {
                         Ok(()) => { ok = true; break; }
                         Err(e) => {
                             logger.log("error", e.code, &h.name, &e.msg);
-                            errors.lock().unwrap().push(format!("{}:{}", h.name, e.code));
+                            push_error(&errors, format!("{}:{}", h.name, e.code));
+                            notify_failure(&cfg, &h.name, e.code);
                             write_state(&cfg, &h, Some(&e));
                             if !e.retryable { break; }
                             thread::sleep(Duration::from_secs(cfg.secs(Some(&h), "retry_backoff")));
@@ -2773,23 +3472,43 @@ fn dispatch(cmd: &str, rest: &[String], cfg_path: &Path, dry: bool, progress: bo
                     for h in &c.hosts { println!("[{}]", h.name); for (k, v, _) in SPECS { let eff = c.get(Some(h), k); if eff != *v { println!("  {:<24} {} (default {})", k, eff, v); } } }
                     Ok(())
                 }
-                "reload" => { let c = ensure_config(cfg_path)?; println!("reloaded {} hosts", c.hosts.len()); Ok(()) }
+                "reload" => {
+                    let c = load_config(cfg_path)?;
+                    println!("reloaded {} hosts from {}", c.hosts.len(), c.path.display()); Ok(())
+                }
                 "backup" | "restore" | "reset" => {
+                    let c = ensure_config(cfg_path)?;
+                    let dir = PathBuf::from(c.get(None, "config_backup_dir"));
                     if sub == "backup" {
-                        let d = PathBuf::from("./backup"); fs::create_dir_all(&d).ok();
-                        let to = d.join(format!("config.{}.txt", now_secs()));
+                        fs::create_dir_all(&dir).ok();
+                        let to = dir.join(format!("config.{}.txt", now_secs()));
                         fs::copy(cfg_path, &to).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?;
                         println!("{}", to.display()); Ok(())
                     } else {
-                        let src = rest.get(1).map(PathBuf::from).unwrap_or_else(|| cfg_path.with_extension("bak"));
-                        if !src.exists() { return Err(AppError::new("E_CONFIG_WRITE", format!("{} missing", src.display()))); }
-                        fs::copy(&src, cfg_path).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?;
-                        println!("restored from {}", src.display()); Ok(())
+                        let _lock = ConfigLock::acquire(cfg_path, 10)?;
+                        let base = cfg_path.file_name().and_then(|s| s.to_str()).unwrap_or("config.txt");
+                        fs::create_dir_all(&dir).ok();
+                        fs::copy(cfg_path, dir.join(format!("{}.{}.bak", base, now_secs()))).ok();
+                        if sub == "reset" {
+                            fs::write(cfg_path, TEMPLATE).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?;
+                            println!("reset to template");
+                        } else {
+                            let src = rest.get(1).map(PathBuf::from).unwrap_or_else(|| cfg_path.with_extension("bak"));
+                            if !src.exists() { return Err(AppError::new("E_CONFIG_WRITE", format!("{} missing", src.display()))); }
+                            fs::copy(&src, cfg_path).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?;
+                            println!("restored from {}", src.display());
+                        }
+                        fs::set_permissions(cfg_path, fs::Permissions::from_mode(0o600)).ok();
+                        Ok(())
                     }
                 }
                 "audit" => {
                     let c = ensure_config(cfg_path)?;
                     for h in &c.hosts { let p = c.get(Some(h), "password"); if !p.is_empty() { println!("{}: password set in config; chmod 600 and .gitignore required", h.name); } }
+                    if !c.get(None, "web_token").is_empty() { println!("web_token set in config; keep the file chmod 600"); }
+                    if c.flag(None, "web_enabled") && c.get(None, "web_bind") == "0.0.0.0" && !c.flag(None, "web_auth") && !c.flag(None, "web_insecure") {
+                        println!("WARNING: web UI binds all interfaces without token auth");
+                    }
                     Ok(())
                 }
                 _ => Err(AppError::new("E_CONFIG_PARSE", "usage: config show|get|set|unset|diff|reload|backup|restore|reset|template|audit")),
@@ -2814,16 +3533,8 @@ fn dispatch(cmd: &str, rest: &[String], cfg_path: &Path, dry: bool, progress: bo
                     let n = rest.get(1).ok_or_else(|| AppError::new("E_CONFIG_PARSE", "usage: host remove|enable|disable NAME"))?;
                     if c.host(n).is_none() { return Err(AppError::new("E_CONFIG_PARSE", format!("unknown host {}", n))); }
                     if sub == "remove" {
-                        let lock = ConfigLock::acquire(cfg_path, 10)?;
-                        let text = fs::read_to_string(cfg_path)?;
-                        let mut out = Vec::new(); let mut skip = false;
-                        for l in text.lines() {
-                            let t = l.trim();
-                            if t.starts_with('[') && t.ends_with(']') { skip = t == format!("[host \"{}\"]", n); }
-                            if !skip { out.push(l.to_string()); }
-                        }
-                        if !dry { fs::write(cfg_path, out.join("\n") + "\n").map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?; }
-                        drop(lock); println!("removed {}", n);
+                        if !dry { config_remove_host(cfg_path, n)?; }
+                        println!("removed {}", n);
                     } else {
                         config_set_key(cfg_path, Some(n), "enabled", if sub == "enable" { "true" } else { "false" }, dry)?;
                         println!("{} {}", n, sub);
@@ -2857,7 +3568,14 @@ fn dispatch(cmd: &str, rest: &[String], cfg_path: &Path, dry: bool, progress: bo
             do_login(&c, h, progress || verbose)?;
             println!("logged in and disconnected: {}", n); Ok(())
         }
-        "logout" => { println!("session state closed"); Ok(()) }
+        "logout" => {
+            let c = ensure_config(cfg_path)?;
+            let n = rest.first().ok_or_else(|| AppError::new("E_CONFIG_PARSE", "usage: logout NAME"))?;
+            let h = c.host(n).ok_or_else(|| AppError::new("E_CONFIG_PARSE", format!("unknown host {}", n)))?;
+            let p = PathBuf::from(c.get(None, "state_dir")).join(format!("{}.state", safe_name(&h.name)));
+            if p.exists() { fs::remove_file(&p).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?; }
+            println!("session state cleared: {}", n); Ok(())
+        }
         "autologin" => autologin(cfg_path, rest, dry, json),
         "ping" => {
             let c = ensure_config(cfg_path)?;
@@ -2867,7 +3585,8 @@ fn dispatch(cmd: &str, rest: &[String], cfg_path: &Path, dry: bool, progress: bo
         }
         "discover" => {
             let n = rest.first().ok_or_else(|| AppError::new("E_CONFIG_PARSE", "usage: discover NAME"))?;
-            for (m, a) in resolve_addresses(n) { println!("{:<12} {}", m, a); } Ok(())
+            let cfg = ensure_config(cfg_path)?;
+            for (m, a) in resolve_addresses(&cfg, n) { println!("{:<12} {}", m, a); } Ok(())
         }
         "capture" => {
             let c = ensure_config(cfg_path)?;
@@ -2876,9 +3595,18 @@ fn dispatch(cmd: &str, rest: &[String], cfg_path: &Path, dry: bool, progress: bo
                 "start" => {
                     let n = rest.get(1).ok_or_else(|| AppError::new("E_CONFIG_PARSE", "usage: capture start NAME"))?;
                     let h = c.host(n).ok_or_else(|| AppError::new("E_CONFIG_PARSE", format!("unknown host {}", n)))?;
+                    let marker = PathBuf::from(c.get(Some(h), "capture_path")).join(".stop");
+                    if marker.exists() && !dry { fs::remove_file(&marker).ok(); }
                     capture(&c, h, progress || verbose)
                 }
-                "stop" => { println!("capture stops when its limit is reached"); Ok(()) }
+                "stop" => {
+                    let dir = PathBuf::from(c.get(None, "capture_path"));
+                    if !dry {
+                        fs::create_dir_all(&dir).ok();
+                        fs::write(dir.join(".stop"), now_secs().to_string()).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?;
+                    }
+                    println!("capture stop requested"); Ok(())
+                }
                 "status" => {
                     let d = PathBuf::from(c.get(None, "capture_path"));
                     if let Ok(rd) = fs::read_dir(&d) { for e in rd.flatten() { println!("{}", e.path().display()); } }
@@ -2916,6 +3644,16 @@ fn dispatch(cmd: &str, rest: &[String], cfg_path: &Path, dry: bool, progress: bo
 fn install_service(c: &Config, dry: bool) -> R<()> {
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/autoremotelogin"));
     let cfg = c.path.to_string_lossy().to_string();
+    let logdir = PathBuf::from(expand_home(&c.get(None, "log_dir")));
+    let stdout = logdir.join("service.out");
+    let stderr = logdir.join("service.err");
+    if !dry {
+        let _ = fs::create_dir_all(&logdir);
+        for p in [&stdout, &stderr] {
+            if !p.exists() { let _ = fs::write(p, b""); }
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
+        }
+    }
     if cfg!(target_os = "macos") {
         let home = env::var("HOME").unwrap_or_default();
         let dir = PathBuf::from(format!("{}/Library/LaunchAgents", home));
@@ -2924,9 +3662,9 @@ fn install_service(c: &Config, dry: bool) -> R<()> {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>Label</key><string>com.diesel7044.autoremotelogin</string>
 <key>ProgramArguments</key><array><string>{}</string><string>--config</string><string>{}</string><string>service</string><string>run</string></array>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardErrorPath</key><string>/tmp/autoremotelogin.err</string>
-<key>StandardOutPath</key><string>/tmp/autoremotelogin.out</string></dict></plist>
-"#, exe.display(), cfg);
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardErrorPath</key><string>{}</string>
+<key>StandardOutPath</key><string>{}</string></dict></plist>
+"#, exe.display(), cfg, stderr.display(), stdout.display());
         if !dry { fs::create_dir_all(&dir).ok(); fs::write(&plist, body).map_err(|e| AppError::new("E_CONFIG_WRITE", format!("{}", e)))?; }
         println!("{}", plist.display());
     } else {
